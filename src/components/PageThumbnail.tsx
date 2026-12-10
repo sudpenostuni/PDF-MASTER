@@ -1,6 +1,6 @@
 import React, { forwardRef } from 'react';
 import { Document, Page } from 'react-pdf';
-import { RotateCw, Trash2, GripVertical, Copy, FilePlus, FileInput, Check } from 'lucide-react';
+import { RotateCw, Trash2, GripVertical, Copy, FilePlus, FileInput, Check, Maximize2 } from 'lucide-react';
 import { PageItem, PDFFile } from '@/lib/pdf-utils';
 import { cn } from '@/lib/utils';
 
@@ -15,12 +15,13 @@ interface PageThumbnailProps extends React.HTMLAttributes<HTMLDivElement> {
   onDuplicate?: (id: string) => void;
   onInsertBlankPage?: (id: string) => void;
   onInsertFile?: (id: string) => void;
+  onViewFullscreen?: (id: string) => void;
   isDoubleView?: boolean;
   dragHandleProps?: any;
 }
 
 export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
-  ({ page, file, isDragging, isSelected, onToggleSelection, onRotate, onRemove, onDuplicate, onInsertBlankPage, onInsertFile, isDoubleView, dragHandleProps, className, style, ...props }, ref) => {
+  ({ page, file, isDragging, isSelected, onToggleSelection, onRotate, onRemove, onDuplicate, onInsertBlankPage, onInsertFile, onViewFullscreen, isDoubleView, dragHandleProps, className, style, ...props }, ref) => {
     return (
       <div
         ref={ref}
@@ -108,7 +109,14 @@ export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
         </div>
 
         {/* Preview */}
-        <div className="aspect-[1/1.414] bg-slate-100 flex items-center justify-center overflow-hidden relative">
+        <div
+          onDoubleClick={() => onViewFullscreen?.(page.id)}
+          className={cn(
+            "aspect-[1/1.414] bg-slate-100 flex items-center justify-center overflow-hidden relative",
+            onViewFullscreen && "cursor-zoom-in"
+          )}
+          title={onViewFullscreen ? "Doppio clic per visualizzare a tutto schermo" : undefined}
+        >
           {page.isBlank ? (
             <div className="text-slate-400 text-sm font-medium">Pagina vuota</div>
           ) : file ? (
@@ -140,6 +148,19 @@ export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
           </div>
           
           <div className="flex items-center gap-1">
+            {onViewFullscreen && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onViewFullscreen(page.id);
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="p-1 hover:bg-indigo-50 rounded text-slate-600 hover:text-indigo-600 transition-colors"
+                title="Visualizza a tutto schermo"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+            )}
              {onRotate && (
               <button
                 onClick={(e) => {

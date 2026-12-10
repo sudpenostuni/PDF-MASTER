@@ -14,6 +14,7 @@ interface SortablePageProps {
   onDuplicate: (id: string) => void;
   onInsertBlankPage: (id: string) => void;
   onInsertFile: (id: string) => void;
+  onViewFullscreen?: (id: string) => void;
   isDoubleView?: boolean;
 }
 
@@ -27,6 +28,7 @@ export const SortablePage: React.FC<SortablePageProps> = ({
   onDuplicate, 
   onInsertBlankPage, 
   onInsertFile,
+  onViewFullscreen,
   isDoubleView
 }) => {
   const {
@@ -58,6 +60,7 @@ export const SortablePage: React.FC<SortablePageProps> = ({
       onDuplicate={onDuplicate}
       onInsertBlankPage={onInsertBlankPage}
       onInsertFile={onInsertFile}
+      onViewFullscreen={onViewFullscreen}
       isDoubleView={isDoubleView}
       dragHandleProps={{ ...attributes, ...listeners }}
     />

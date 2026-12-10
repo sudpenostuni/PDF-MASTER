@@ -1,6 +1,104 @@
-import { PDFDocument, degrees } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFStream, PDFNumber, degrees } from 'pdf-lib';
 import { v4 as uuidv4 } from 'uuid';
 import { pdfjs } from 'react-pdf';
+import {
+  type ShadowDetailMode,
+  type ShadowOutputQuality,
+  type CpuPowerMode,
+  type ShadowRemovalOptions,
+  DEFAULT_SHADOW_REMOVAL_OPTIONS,
+  applyBindingShadowRemoval,
+} from './image-processors';
+import type { WorkerJobTask } from './image-worker';
+import {
+  ImageWorkerPool,
+  getHardwareCores,
+  getWorkerCountForMode,
+} from './worker-pool';
+
+export {
+  type ShadowDetailMode,
+  type ShadowOutputQuality,
+  type CpuPowerMode,
+  type ShadowRemovalOptions,
+  DEFAULT_SHADOW_REMOVAL_OPTIONS,
+  applyBindingShadowRemoval,
+  getHardwareCores,
+  getWorkerCountForMode,
+};
+
+const MAX_CANVAS_DIMENSION = 4400; // Safe high-res cap (~300+ DPI even on A3)
+const DEFAULT_HIGH_QUALITY_DPI_SCALE = 300 / 72; // ~4.167x (300 DPI)
+const HIGH_QUALITY_JPEG = 0.95;
+
+/**
+ * Inspects the PDF page's embedded image XObjects to determine the exact
+ * native pixel scale of the original scan (1:1 pixel fidelity).
+ * Falls back to 300 DPI for vector/text pages, capped safely for browser canvases.
+ */
+function getNativePageScale(
+  pdfLibDoc: PDFDocument,
+  pageIndex: number,
+  viewportWidth: number,
+  viewportHeight: number
+): number {
+  let targetScale = DEFAULT_HIGH_QUALITY_DPI_SCALE;
+
+  try {
+    const page = pdfLibDoc.getPage(pageIndex);
+    const resources = page.node.Resources();
+    const xObjects = resources?.lookup(PDFName.of('XObject'));
+
+    if (xObjects instanceof PDFDict) {
+      let maxImgLong = 0;
+      let maxImgShort = 0;
+
+      for (const [, ref] of xObjects.entries()) {
+        const obj = pdfLibDoc.context.lookup(ref);
+        if (obj instanceof PDFStream) {
+          const subtype = obj.dict.lookup(PDFName.of('Subtype'));
+          if (subtype === PDFName.of('Image')) {
+            const wObj = obj.dict.lookup(PDFName.of('Width'));
+            const hObj = obj.dict.lookup(PDFName.of('Height'));
+            if (wObj instanceof PDFNumber && hObj instanceof PDFNumber) {
+              const iw = wObj.asNumber();
+              const ih = hObj.asNumber();
+              const longSide = Math.max(iw, ih);
+              const shortSide = Math.min(iw, ih);
+              if (longSide * shortSide > maxImgLong * maxImgShort) {
+                maxImgLong = longSide;
+                maxImgShort = shortSide;
+              }
+            }
+          }
+        }
+      }
+
+      if (maxImgLong > 0 && maxImgShort > 0) {
+        const pageLong = Math.max(viewportWidth, viewportHeight);
+        const pageShort = Math.min(viewportWidth, viewportHeight);
+        const detectedScale = Math.max(maxImgLong / pageLong, maxImgShort / pageShort);
+        // Ignore tiny decorative logos (< 1.2x), otherwise match exact native scan pixels
+        if (detectedScale >= 1.2) {
+          targetScale = detectedScale;
+        }
+      }
+    }
+  } catch {
+    // Fallback to default 300 DPI scale if PDF structure is non-standard
+  }
+
+  const maxAllowedScale = MAX_CANVAS_DIMENSION / Math.max(viewportWidth, viewportHeight);
+  return Math.max(1.0, Math.min(targetScale, maxAllowedScale));
+}
+
+async function canvasToJpegBytes(canvas: HTMLCanvasElement, quality: number): Promise<ArrayBuffer> {
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, 'image/jpeg', quality)
+  );
+  if (!blob) throw new Error('Impossibile codificare l\'immagine della pagina');
+  return await blob.arrayBuffer();
+}
 
 export interface PageItem {
   id: string;
@@ -186,6 +284,7 @@ export async function lightenPages(
 ): Promise<Uint8Array> {
   const mergedPdf = await PDFDocument.create();
   const pdfDocsCache: Record<string, any> = {};
+  const pdfLibCache: Record<string, PDFDocument> = {};
 
   for (const pageItem of pagesToProcess) {
     if (pageItem.isBlank) {
@@ -197,24 +296,31 @@ export async function lightenPages(
     if (!file) continue;
 
     if (!pdfDocsCache[file.id]) {
-      pdfDocsCache[file.id] = await pdfjs.getDocument({ data: file.data }).promise;
+      pdfDocsCache[file.id] = await pdfjs.getDocument({ data: file.data.slice(0) }).promise;
+    }
+    if (!pdfLibCache[file.id]) {
+      pdfLibCache[file.id] = await PDFDocument.load(file.data);
     }
 
     const pdfDoc = pdfDocsCache[file.id];
     const page = await pdfDoc.getPage(pageItem.pageIndex + 1);
-
-    // Scale 2.0 provides a good balance between quality and performance
-    const scale = 2.0;
+    const originalViewport = page.getViewport({ scale: 1.0 });
+    const scale = getNativePageScale(
+      pdfLibCache[file.id],
+      pageItem.pageIndex,
+      originalViewport.width,
+      originalViewport.height
+    );
     const viewport = page.getViewport({ scale });
     
     const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas context not available');
 
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
 
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    await (page.render as any)({ canvasContext: ctx, viewport }).promise;
 
     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const data = imageData.data;
@@ -247,12 +353,9 @@ export async function lightenPages(
     
     ctx.putImageData(imageData, 0, 0);
     
-    const imgDataUrl = canvas.toDataURL('image/jpeg', 0.85);
-    const imgBytes = await fetch(imgDataUrl).then(res => res.arrayBuffer());
-    
+    const imgBytes = await canvasToJpegBytes(canvas, HIGH_QUALITY_JPEG);
     const jpgImage = await mergedPdf.embedJpg(imgBytes);
     
-    const originalViewport = page.getViewport({ scale: 1.0 });
     const newPage = mergedPdf.addPage([originalViewport.width, originalViewport.height]);
     
     newPage.drawImage(jpgImage, {
@@ -265,6 +368,13 @@ export async function lightenPages(
     if (pageItem.rotation) {
        newPage.setRotation(degrees(pageItem.rotation));
     }
+
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  for (const doc of Object.values(pdfDocsCache)) {
+    try { await doc.destroy(); } catch { /* ignore */ }
   }
 
   return await mergedPdf.save();
@@ -295,7 +405,7 @@ export async function compressPDF(
     canvas.width = viewport.width;
     canvas.height = viewport.height;
 
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    await (page.render as any)({ canvasContext: ctx, viewport }).promise;
 
     if (mode === 'grayscale' || mode === 'bw') {
       const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -385,95 +495,210 @@ export async function createTwoUpPDF(
   return await newPdf.save();
 }
 
-export async function processPages(
+interface ParallelPageResult {
+  isBlank: boolean;
+  width: number;
+  height: number;
+  rotation: number;
+  jpegBytes?: ArrayBuffer;
+}
+
+/**
+ * Shared multi-core bounded-concurrency PDF page batch processor.
+ * Renders pages at native 1:1 (or fixed) scale on the main thread, immediately
+ * releases canvas memory, and dispatches pixel processing + JPEG encoding across
+ * a pool of Web Workers with zero-copy ArrayBuffer transfers.
+ */
+async function runParallelPageBatch(
   files: PDFFile[],
   pagesToProcess: PageItem[],
-  mode: 'compress' | 'grayscale' | 'bw',
-  onProgress?: (progress: number) => void
+  config: {
+    cpuPower: CpuPowerMode;
+    useNativeScale: boolean;
+    fixedScale?: number;
+    jpegQuality: number;
+    task: WorkerJobTask;
+  },
+  onProgress?: (progress: number, current: number, total: number, workerCount: number) => void
 ): Promise<Uint8Array> {
-  const mergedPdf = await PDFDocument.create();
-  const pdfDocsCache: Record<string, any> = {};
+  const total = pagesToProcess.length;
+  if (total === 0) {
+    const emptyPdf = await PDFDocument.create();
+    return await emptyPdf.save();
+  }
 
-  for (let idx = 0; idx < pagesToProcess.length; idx++) {
-    const pageItem = pagesToProcess[idx];
-    
-    if (pageItem.isBlank) {
+  const nonBlankCount = pagesToProcess.filter((p) => !p.isBlank).length;
+  const pool = new ImageWorkerPool(config.cpuPower, Math.max(1, nonBlankCount));
+  const pdfDocsCache: Record<string, any> = {};
+  const pdfLibCache: Record<string, PDFDocument> = {};
+  const results: (ParallelPageResult | null)[] = new Array(total).fill(null);
+  const inFlight = new Set<Promise<void>>();
+
+  let completedCount = 0;
+  const reportProgress = () => {
+    completedCount++;
+    if (onProgress) {
+      onProgress(
+        Math.round((completedCount / total) * 100),
+        completedCount,
+        total,
+        pool.workerCount
+      );
+    }
+  };
+
+  if (onProgress) {
+    onProgress(0, 0, total, pool.workerCount);
+  }
+
+  try {
+    for (let idx = 0; idx < total; idx++) {
+      const pageItem = pagesToProcess[idx];
+
+      if (pageItem.isBlank) {
+        results[idx] = { isBlank: true, width: 0, height: 0, rotation: 0 };
+        reportProgress();
+        continue;
+      }
+
+      const file = files.find((f) => f.id === pageItem.fileId);
+      if (!file) {
+        reportProgress();
+        continue;
+      }
+
+      if (!pdfDocsCache[file.id]) {
+        // Pass a slice copy so pdfjs worker transfer never detaches file.data
+        pdfDocsCache[file.id] = await pdfjs.getDocument({ data: file.data.slice(0) }).promise;
+      }
+      if (config.useNativeScale && !pdfLibCache[file.id]) {
+        pdfLibCache[file.id] = await PDFDocument.load(file.data);
+      }
+
+      // Bounded backpressure: keep at most `pool.workerCount` full-res RGBA pages in flight
+      while (inFlight.size >= pool.workerCount) {
+        await Promise.race(inFlight);
+      }
+
+      const pdfDoc = pdfDocsCache[file.id];
+      const page = await pdfDoc.getPage(pageItem.pageIndex + 1);
+      const originalViewport = page.getViewport({ scale: 1.0 });
+
+      const renderScale = config.useNativeScale
+        ? getNativePageScale(
+            pdfLibCache[file.id],
+            pageItem.pageIndex,
+            originalViewport.width,
+            originalViewport.height
+          )
+        : (config.fixedScale ?? 1.5);
+      const viewport = page.getViewport({ scale: renderScale });
+
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Canvas context not available');
+
+      const w = Math.round(viewport.width);
+      const h = Math.round(viewport.height);
+      canvas.width = w;
+      canvas.height = h;
+
+      await (page.render as any)({ canvasContext: ctx, viewport }).promise;
+      const imageData = ctx.getImageData(0, 0, w, h);
+
+      // Immediately release canvas RAM before transferring RGBA buffer to worker
+      canvas.width = 0;
+      canvas.height = 0;
+
+      const pageIdx = idx;
+      const pageW = originalViewport.width;
+      const pageH = originalViewport.height;
+      const pageRot = pageItem.rotation;
+
+      const tracked: Promise<void> = pool
+        .submit(imageData.data.buffer, w, h, config.jpegQuality, config.task)
+        .then((jpegBytes) => {
+          results[pageIdx] = {
+            isBlank: false,
+            width: pageW,
+            height: pageH,
+            rotation: pageRot,
+            jpegBytes,
+          };
+          reportProgress();
+        })
+        .finally(() => {
+          inFlight.delete(tracked);
+        });
+
+      inFlight.add(tracked);
+
+      // Yield briefly to keep UI responsive during heavy rendering
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    await Promise.all(inFlight);
+  } finally {
+    pool.terminate();
+    for (const doc of Object.values(pdfDocsCache)) {
+      try {
+        await doc.destroy();
+      } catch {
+        // ignore destroy errors
+      }
+    }
+  }
+
+  const mergedPdf = await PDFDocument.create();
+  for (let i = 0; i < total; i++) {
+    const res = results[i];
+    if (!res) continue;
+
+    if (res.isBlank) {
       mergedPdf.addPage();
       continue;
     }
 
-    const file = files.find(f => f.id === pageItem.fileId);
-    if (!file) continue;
+    if (!res.jpegBytes) continue;
+    const jpgImage = await mergedPdf.embedJpg(res.jpegBytes);
+    const newPage = mergedPdf.addPage([res.width, res.height]);
 
-    if (!pdfDocsCache[file.id]) {
-      pdfDocsCache[file.id] = await pdfjs.getDocument({ data: file.data }).promise;
-    }
-
-    const pdfDoc = pdfDocsCache[file.id];
-    const page = await pdfDoc.getPage(pageItem.pageIndex + 1);
-
-    const scale = mode === 'compress' ? 1.0 : 1.5;
-    const viewport = page.getViewport({ scale });
-    
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas context not available');
-
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
-
-    await page.render({ canvasContext: ctx, viewport }).promise;
-
-    if (mode === 'grayscale' || mode === 'bw') {
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const data = imageData.data;
-
-      for (let j = 0; j < data.length; j += 4) {
-        const r = data[j];
-        const g = data[j + 1];
-        const b = data[j + 2];
-        
-        let gray = 0.299 * r + 0.587 * g + 0.114 * b;
-        
-        if (mode === 'bw') {
-          gray = gray > 150 ? 255 : 0;
-        }
-        
-        data[j] = gray;
-        data[j + 1] = gray;
-        data[j + 2] = gray;
-      }
-      ctx.putImageData(imageData, 0, 0);
-    }
-
-    const quality = mode === 'compress' ? 0.6 : 0.8;
-    const imgDataUrl = canvas.toDataURL('image/jpeg', quality);
-    const imgBytes = await fetch(imgDataUrl).then(res => res.arrayBuffer());
-    
-    const jpgImage = await mergedPdf.embedJpg(imgBytes);
-    
-    const originalViewport = page.getViewport({ scale: 1.0 });
-    const newPage = mergedPdf.addPage([originalViewport.width, originalViewport.height]);
-    
     newPage.drawImage(jpgImage, {
       x: 0,
       y: 0,
-      width: originalViewport.width,
-      height: originalViewport.height,
+      width: res.width,
+      height: res.height,
     });
-    
-    if (pageItem.rotation) {
-       newPage.setRotation(degrees(pageItem.rotation));
+
+    if (res.rotation) {
+      newPage.setRotation(degrees(res.rotation));
     }
 
-    if (onProgress) {
-      onProgress(Math.round(((idx + 1) / pagesToProcess.length) * 100));
-    }
-    
-    await new Promise(resolve => setTimeout(resolve, 0));
+    results[i] = null;
   }
 
   return await mergedPdf.save();
+}
+
+export async function processPages(
+  files: PDFFile[],
+  pagesToProcess: PageItem[],
+  mode: 'compress' | 'grayscale' | 'bw',
+  onProgress?: (progress: number, current: number, total: number, workerCount: number) => void,
+  cpuPower: CpuPowerMode = 'fast'
+): Promise<Uint8Array> {
+  return runParallelPageBatch(
+    files,
+    pagesToProcess,
+    {
+      cpuPower,
+      useNativeScale: mode !== 'compress',
+      fixedScale: 1.0,
+      jpegQuality: mode === 'compress' ? 0.6 : HIGH_QUALITY_JPEG,
+      task: { kind: mode },
+    },
+    onProgress
+  );
 }
 
 export async function convertGraphicDesignToBooklet(
@@ -587,3 +812,49 @@ export async function convertGraphicDesignToBooklet(
   
   return await finalPdf.save();
 }
+
+export async function whitenPaperPages(
+  files: PDFFile[],
+  pagesToProcess: PageItem[],
+  level: number, // 1 to 4
+  keepColor: boolean,
+  onProgress?: (progress: number, current: number, total: number, workerCount: number) => void,
+  cpuPower: CpuPowerMode = 'fast'
+): Promise<Uint8Array> {
+  return runParallelPageBatch(
+    files,
+    pagesToProcess,
+    {
+      cpuPower,
+      useNativeScale: true,
+      jpegQuality: HIGH_QUALITY_JPEG,
+      task: { kind: 'whiten', level, keepColor },
+    },
+    onProgress
+  );
+}
+
+export async function removeBindingShadowPages(
+  files: PDFFile[],
+  pagesToProcess: PageItem[],
+  options: ShadowRemovalOptions,
+  onProgress?: (progress: number, current: number, total: number, workerCount: number) => void
+): Promise<Uint8Array> {
+  const qualityMode = options.qualityMode ?? 'original';
+  const cpuPower = options.cpuPower ?? 'fast';
+
+  return runParallelPageBatch(
+    files,
+    pagesToProcess,
+    {
+      cpuPower,
+      useNativeScale: qualityMode === 'original',
+      fixedScale: 1.5,
+      jpegQuality: qualityMode === 'compact' ? 0.85 : HIGH_QUALITY_JPEG,
+      task: { kind: 'shadow', options },
+    },
+    onProgress
+  );
+}
+
+
