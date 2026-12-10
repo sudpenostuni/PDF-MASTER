@@ -19,9 +19,9 @@ import {
 } from '@dnd-kit/sortable';
 import { pdfjs } from 'react-pdf';
 import { v4 as uuidv4 } from 'uuid';
-import { Plus, FileUp, Download, FilePlus, Trash, Columns, Book, LayoutGrid, BookOpen, SunMedium, CheckSquare, Square, Copy, Trash2, Sparkles, BookOpenCheck, Maximize2, Undo2 } from 'lucide-react';
+import { Plus, FileUp, Download, FilePlus, Trash, Columns, Book, LayoutGrid, BookOpen, SunMedium, CheckSquare, Square, Copy, Trash2, Sparkles, BookOpenCheck, Maximize2, Undo2, Ruler } from 'lucide-react';
 
-import { loadPDF, loadPDFFromBytes, generateMergedPDF, splitPDFPages, reorderPagesForBooklet, lightenPages, compressPDF, processPages, createTwoUpPDF, convertGraphicDesignToBooklet, whitenPaperPages, removeBindingShadowPages, type ShadowRemovalOptions, type CpuPowerMode, type PageItem, type PDFFile } from '@/lib/pdf-utils';
+import { loadPDF, loadPDFFromBytes, generateMergedPDF, splitPDFPages, reorderPagesForBooklet, lightenPages, compressPDF, processPages, createTwoUpPDF, convertGraphicDesignToBooklet, whitenPaperPages, removeBindingShadowPages, deskewPages, type ShadowRemovalOptions, type DeskewOptions, type CpuPowerMode, type PageItem, type PDFFile } from '@/lib/pdf-utils';
 import { SortablePage } from '@/components/SortablePage';
 import { PageThumbnail } from '@/components/PageThumbnail';
 import { ProcessingPopup } from '@/components/ProcessingPopup';
@@ -29,6 +29,7 @@ import { SplitPageModal } from '@/components/SplitPageModal';
 import { CompressionModal, type CompressionMode } from '@/components/CompressionModal';
 import { WhitenModal } from '@/components/WhitenModal';
 import { RemoveShadowModal } from '@/components/RemoveShadowModal';
+import { DeskewModal } from '@/components/DeskewModal';
 import { PageViewerModal } from '@/components/PageViewerModal';
 import { cn } from '@/lib/utils';
 import { SplitConfig } from '@/lib/pdf-utils';
@@ -146,6 +147,7 @@ export default function PDFEditor() {
   const [isSplitModalOpen, setIsSplitModalOpen] = useState(false);
   const [isWhitenModalOpen, setIsWhitenModalOpen] = useState(false);
   const [isShadowModalOpen, setIsShadowModalOpen] = useState(false);
+  const [isDeskewModalOpen, setIsDeskewModalOpen] = useState(false);
   const [viewerPageIndex, setViewerPageIndex] = useState<number | null>(null);
   const shadowModalPages = useMemo(
     () => (selectedPages.size > 0 ? pages.filter(p => selectedPages.has(p.id)) : pages),
@@ -185,7 +187,7 @@ export default function PDFEditor() {
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
           return;
         }
-        if (undoStack.length > 0 && !isSplitModalOpen && !isShadowModalOpen && !isWhitenModalOpen) {
+        if (undoStack.length > 0 && !isSplitModalOpen && !isShadowModalOpen && !isWhitenModalOpen && !isDeskewModalOpen) {
           e.preventDefault();
           handleUndo();
         }
@@ -193,7 +195,7 @@ export default function PDFEditor() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, undoStack.length, isSplitModalOpen, isShadowModalOpen, isWhitenModalOpen]);
+  }, [handleUndo, undoStack.length, isSplitModalOpen, isShadowModalOpen, isWhitenModalOpen, isDeskewModalOpen]);
   
   const [compressionModalState, setCompressionModalState] = useState<{
     isOpen: boolean;
@@ -892,6 +894,82 @@ export default function PDFEditor() {
     }
   };
 
+  const handleDeskewPages = async (options: DeskewOptions) => {
+    setIsDeskewModalOpen(false);
+
+    if (pages.length === 0) return;
+
+    const pagesToProcess = selectedPages.size > 0
+      ? pages.filter(p => selectedPages.has(p.id))
+      : pages;
+
+    setPopupState({
+      isOpen: true,
+      status: 'processing',
+      message: `Raddrizzamento automatico... Pagina 0 di ${pagesToProcess.length} (0%)`,
+      progress: 0,
+    });
+
+    try {
+      const processedPdfBytes = await deskewPages(
+        files,
+        pagesToProcess,
+        options,
+        (progress, current, total, workers) => {
+          setPopupState(prev => ({
+            ...prev,
+            message: `Raddrizzamento automatico (${workers} core)... Pagina ${current} di ${total} (${progress}%)`,
+            progress,
+          }));
+        }
+      );
+
+      const newFile = await loadPDFFromBytes(
+        processedPdfBytes.slice().buffer,
+        'Raddrizzato_Document.pdf'
+      );
+
+      const newPages: PageItem[] = [];
+      for (let i = 0; i < newFile.pageCount; i++) {
+        newPages.push({
+          id: uuidv4(),
+          fileId: newFile.id,
+          pageIndex: i,
+          rotation: 0,
+        });
+      }
+
+      saveUndoSnapshot();
+      setFiles(prev => [...prev, newFile]);
+
+      setPages(prev => {
+        const next = [...prev];
+        let newPageIndex = 0;
+        for (let i = 0; i < next.length; i++) {
+          if (pagesToProcess.find(p => p.id === next[i].id)) {
+            next[i] = newPages[newPageIndex++];
+          }
+        }
+        return next;
+      });
+
+      setSelectedPages(new Set());
+
+      setPopupState({
+        isOpen: true,
+        status: 'success',
+        message: `Raddrizzamento completato su ${pagesToProcess.length} pagine!`,
+      });
+    } catch (error) {
+      console.error(error);
+      setPopupState({
+        isOpen: true,
+        status: 'error',
+        message: 'Errore durante il raddrizzamento automatico delle pagine.',
+      });
+    }
+  };
+
   const handleTwoUp = async () => {
     if (pages.length === 0) return;
 
@@ -1169,6 +1247,7 @@ export default function PDFEditor() {
         { label: 'Schiarisci Sfondo', icon: <SunMedium className="w-4 h-4" />, onClick: handleLightenBackground, disabled: pages.length === 0 },
         { label: 'Rimuovi Ingiallimento Carta...', icon: <Sparkles className="w-4 h-4 text-amber-500" />, onClick: () => setIsWhitenModalOpen(true), disabled: pages.length === 0 },
         { label: 'Rimuovi Ombra Rilegatura...', icon: <BookOpenCheck className="w-4 h-4 text-indigo-600" />, onClick: () => setIsShadowModalOpen(true), disabled: pages.length === 0 },
+        { label: 'Raddrizza Pagine (Auto-Deskew)...', icon: <Ruler className="w-4 h-4 text-emerald-600" />, onClick: () => setIsDeskewModalOpen(true), disabled: pages.length === 0 },
         { divider: true },
         { label: 'Comprimi PDF', icon: <FileDown className="w-4 h-4" />, onClick: () => handleProcessPages('compress'), disabled: pages.length === 0 },
         { label: 'Scala di grigi', icon: <ImageIcon className="w-4 h-4" />, onClick: () => handleProcessPages('grayscale'), disabled: pages.length === 0 },
@@ -1233,6 +1312,9 @@ export default function PDFEditor() {
           </button>
           <button onClick={() => setIsShadowModalOpen(true)} disabled={pages.length === 0} className="p-2 text-indigo-600 hover:bg-indigo-50 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed" title="Rimuovi Ombra Rilegatura">
             <BookOpenCheck className="w-4 h-4" />
+          </button>
+          <button onClick={() => setIsDeskewModalOpen(true)} disabled={pages.length === 0} className="p-2 text-emerald-600 hover:bg-emerald-50 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed" title="Raddrizza Pagine (Auto-Deskew)">
+            <Ruler className="w-4 h-4" />
           </button>
           <div className="h-6 w-px bg-slate-200 mx-1" />
           <div className="flex bg-slate-100 p-0.5 rounded-md">
@@ -1376,6 +1458,15 @@ export default function PDFEditor() {
         selectedPagesCount={selectedPages.size}
         onConfirm={handleRemoveBindingShadow}
         onCancel={() => setIsShadowModalOpen(false)}
+      />
+
+      <DeskewModal
+        isOpen={isDeskewModalOpen}
+        files={files}
+        pages={shadowModalPages}
+        selectedPagesCount={selectedPages.size}
+        onConfirm={handleDeskewPages}
+        onCancel={() => setIsDeskewModalOpen(false)}
       />
 
       <PageViewerModal

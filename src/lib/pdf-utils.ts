@@ -8,6 +8,13 @@ import {
   type ShadowRemovalOptions,
   DEFAULT_SHADOW_REMOVAL_OPTIONS,
   applyBindingShadowRemoval,
+  type DeskewPageMode,
+  type DeskewGeometryMode,
+  type DeskewOptions,
+  type DeskewDetectionResult,
+  DEFAULT_DESKEW_OPTIONS,
+  detectDeskewAngles,
+  applyDeskewWithAngles,
 } from './image-processors';
 import type { WorkerJobTask } from './image-worker';
 import {
@@ -23,6 +30,13 @@ export {
   type ShadowRemovalOptions,
   DEFAULT_SHADOW_REMOVAL_OPTIONS,
   applyBindingShadowRemoval,
+  type DeskewPageMode,
+  type DeskewGeometryMode,
+  type DeskewOptions,
+  type DeskewDetectionResult,
+  DEFAULT_DESKEW_OPTIONS,
+  detectDeskewAngles,
+  applyDeskewWithAngles,
   getHardwareCores,
   getWorkerCountForMode,
 };
@@ -852,6 +866,29 @@ export async function removeBindingShadowPages(
       fixedScale: 1.5,
       jpegQuality: qualityMode === 'compact' ? 0.85 : HIGH_QUALITY_JPEG,
       task: { kind: 'shadow', options },
+    },
+    onProgress
+  );
+}
+
+export async function deskewPages(
+  files: PDFFile[],
+  pagesToProcess: PageItem[],
+  options: DeskewOptions,
+  onProgress?: (progress: number, current: number, total: number, workerCount: number) => void
+): Promise<Uint8Array> {
+  const qualityMode = options.qualityMode ?? 'original';
+  const cpuPower = options.cpuPower ?? 'fast';
+
+  return runParallelPageBatch(
+    files,
+    pagesToProcess,
+    {
+      cpuPower,
+      useNativeScale: qualityMode === 'original',
+      fixedScale: 1.5,
+      jpegQuality: qualityMode === 'compact' ? 0.85 : HIGH_QUALITY_JPEG,
+      task: { kind: 'deskew', options },
     },
     onProgress
   );

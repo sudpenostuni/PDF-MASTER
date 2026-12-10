@@ -2,6 +2,7 @@ import {
   applyBindingShadowRemovalRaw,
   applyWhitenPaperRaw,
   applyGrayscaleOrBwRaw,
+  applyAutoDeskewRaw,
   type CpuPowerMode,
 } from './image-processors';
 import type {
@@ -195,6 +196,8 @@ export class ImageWorkerPool {
       applyBindingShadowRemovalRaw(rgba, width, height, task.options);
     } else if (task.kind === 'whiten') {
       applyWhitenPaperRaw(rgba, task.level, task.keepColor);
+    } else if (task.kind === 'deskew') {
+      applyAutoDeskewRaw(rgba, width, height, task.options);
     } else if (task.kind === 'grayscale' || task.kind === 'bw') {
       applyGrayscaleOrBwRaw(rgba, task.kind);
     }

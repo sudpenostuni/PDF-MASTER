@@ -2,12 +2,15 @@ import {
   applyBindingShadowRemovalRaw,
   applyWhitenPaperRaw,
   applyGrayscaleOrBwRaw,
+  applyAutoDeskewRaw,
   type ShadowRemovalOptions,
+  type DeskewOptions,
 } from './image-processors';
 
 export type WorkerJobTask =
   | { kind: 'shadow'; options: ShadowRemovalOptions }
   | { kind: 'whiten'; level: number; keepColor: boolean }
+  | { kind: 'deskew'; options: DeskewOptions }
   | { kind: 'grayscale' }
   | { kind: 'bw' }
   | { kind: 'compress' };
@@ -43,6 +46,8 @@ workerScope.onmessage = async (ev: MessageEvent<WorkerRequestMessage>) => {
       applyBindingShadowRemovalRaw(rgba, width, height, task.options);
     } else if (task.kind === 'whiten') {
       applyWhitenPaperRaw(rgba, task.level, task.keepColor);
+    } else if (task.kind === 'deskew') {
+      applyAutoDeskewRaw(rgba, width, height, task.options);
     } else if (task.kind === 'grayscale' || task.kind === 'bw') {
       applyGrayscaleOrBwRaw(rgba, task.kind);
     }

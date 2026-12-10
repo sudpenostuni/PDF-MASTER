@@ -539,3 +539,623 @@ export function applyGrayscaleOrBwRaw(
     data[j + 2] = out;
   }
 }
+
+export type DeskewPageMode = 'full' | 'spread';
+export type DeskewGeometryMode = 'all' | 'lines' | 'horizontal';
+
+export interface DeskewOptions {
+  /** 'full' = single angle for entire page; 'spread' = independent left/right half straightening */
+  pageMode: DeskewPageMode;
+  /** Center split position (%) when pageMode === 'spread' (40..60, default 50) */
+  splitPosition: number;
+  /** Maximum skew search range in degrees (default 10) */
+  maxAngle: number;
+  /** Which geometric elements drive angle detection */
+  geometryMode: DeskewGeometryMode;
+  /** Minimum detected angle (degrees) below which page is left untouched (default 0.15) */
+  minAngleThreshold: number;
+  /** Optional manual fine-tune adjustment added to detected angle in degrees (-5..+5, default 0) */
+  manualOffset: number;
+  /** Optional auto-crop of rotated corner margins (default false: white-fill corners without cropping content) */
+  autoCrop: boolean;
+  /** Output resolution mode: 'original' (1:1 native scan) or 'compact' (1.5x) */
+  qualityMode?: ShadowOutputQuality;
+  /** CPU parallelism level for batch worker pool */
+  cpuPower?: CpuPowerMode;
+}
+
+export const DEFAULT_DESKEW_OPTIONS: DeskewOptions = {
+  pageMode: 'full',
+  splitPosition: 50,
+  maxAngle: 10,
+  geometryMode: 'all',
+  minAngleThreshold: 0.15,
+  manualOffset: 0,
+  autoCrop: false,
+  qualityMode: 'original',
+  cpuPower: 'fast',
+};
+
+export interface DeskewDetectionResult {
+  /** Detected clockwise tilt in degrees (average of halves in spread mode) */
+  angle: number;
+  /** Left-half detected tilt in degrees (spread mode) */
+  leftAngle?: number;
+  /** Right-half detected tilt in degrees (spread mode) */
+  rightAngle?: number;
+  /** Detection confidence 0..100 */
+  confidence: number;
+  /** Effective correction tilt applied (after threshold + manualOffset) */
+  appliedAngle: number;
+  appliedLeftAngle?: number;
+  appliedRightAngle?: number;
+}
+
+interface RegionSkewEstimate {
+  angle: number;
+  confidence: number;
+}
+
+/**
+ * Estimates clockwise page tilt (in degrees) inside [roiX0, roiX1) x [0, height)
+ * using shadow-invariant Sobel gradients and two-stage directional edge projection (Radon).
+ */
+function detectRegionGeometricSkew(
+  data: Uint8ClampedArray,
+  imgWidth: number,
+  imgHeight: number,
+  roiX0: number,
+  roiX1: number,
+  maxAngle: number,
+  geometryMode: DeskewGeometryMode,
+  skipLeftMarginFrac: number,
+  skipRightMarginFrac: number
+): RegionSkewEstimate {
+  const roiW = roiX1 - roiX0;
+  if (roiW < 32 || imgHeight < 32) {
+    return { angle: 0, confidence: 0 };
+  }
+
+  // 1. Downsample ROI to anti-aliased luminance grid (~520px max dim)
+  const maxAnalysisDim = 520;
+  const scale = Math.max(1, Math.max(roiW, imgHeight) / maxAnalysisDim);
+  const aw = Math.max(24, Math.round(roiW / scale));
+  const ah = Math.max(24, Math.round(imgHeight / scale));
+  const lum = new Float32Array(aw * ah);
+
+  for (let ay = 0; ay < ah; ay++) {
+    const y0 = Math.floor((ay * imgHeight) / ah);
+    const y1 = Math.min(imgHeight, Math.max(y0 + 1, Math.floor(((ay + 1) * imgHeight) / ah)));
+    for (let ax = 0; ax < aw; ax++) {
+      const x0 = roiX0 + Math.floor((ax * roiW) / aw);
+      const x1 = roiX0 + Math.min(roiW, Math.max(x0 - roiX0 + 1, Math.floor(((ax + 1) * roiW) / aw)));
+      let sum = 0;
+      let count = 0;
+      for (let y = y0; y < y1; y++) {
+        let idx = (y * imgWidth + x0) * 4;
+        for (let x = x0; x < x1; x++, idx += 4) {
+          sum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          count++;
+        }
+      }
+      lum[ay * aw + ax] = count > 0 ? sum / count : 255;
+    }
+  }
+
+  // 2. Compute Sobel horizontal & vertical directional edge strength maps (immune to slow binding shadows)
+  const padL = Math.max(2, Math.round(aw * skipLeftMarginFrac));
+  const padR = Math.max(2, Math.round(aw * skipRightMarginFrac));
+  const padY = Math.max(2, Math.round(ah * 0.025));
+
+  const xMin = Math.min(aw - 2, padL);
+  const xMax = Math.max(xMin + 1, aw - 1 - padR);
+  const yMin = Math.min(ah - 2, padY);
+  const yMax = Math.max(yMin + 1, ah - 1 - padY);
+
+  const ehMap = new Float32Array(aw * ah);
+  const evMap = new Float32Array(aw * ah);
+  const histH = new Uint32Array(256);
+  const histV = new Uint32Array(256);
+  let totalHPos = 0;
+  let totalVPos = 0;
+
+  const useVertical = geometryMode !== 'horizontal';
+
+  for (let y = yMin; y < yMax; y++) {
+    const rowPrev = (y - 1) * aw;
+    const rowCurr = y * aw;
+    const rowNext = (y + 1) * aw;
+
+    for (let x = xMin; x < xMax; x++) {
+      const tl = lum[rowPrev + x - 1];
+      const tm = lum[rowPrev + x];
+      const tr = lum[rowPrev + x + 1];
+      const ml = lum[rowCurr + x - 1];
+      const mr = lum[rowCurr + x + 1];
+      const bl = lum[rowNext + x - 1];
+      const bm = lum[rowNext + x];
+      const br = lum[rowNext + x + 1];
+
+      const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+      const gy = -tl - 2 * tm - tr + bl + 2 * bm + br;
+      const agx = gx < 0 ? -gx : gx;
+      const agy = gy < 0 ? -gy : gy;
+
+      const eh = agy - 0.55 * agx;
+      if (eh > 20) {
+        const idx = rowCurr + x;
+        ehMap[idx] = eh;
+        const bin = eh >= 1020 ? 255 : (eh * 0.25) | 0;
+        histH[bin]++;
+        totalHPos++;
+      }
+
+      if (useVertical) {
+        const ev = agx - 0.55 * agy;
+        if (ev > 20) {
+          const idx = rowCurr + x;
+          evMap[idx] = ev;
+          const bin = ev >= 1020 ? 255 : (ev * 0.25) | 0;
+          histV[bin]++;
+          totalVPos++;
+        }
+      }
+    }
+  }
+
+  // Determine adaptive quantile thresholds so strong geometric lines dominate
+  const keepFraction = geometryMode === 'lines' ? 0.22 : 0.45;
+  const pickThreshold = (hist: Uint32Array, totalPos: number): number => {
+    if (totalPos < 30) return 99999;
+    const target = Math.max(30, Math.min(22000, Math.round(totalPos * keepFraction)));
+    let acc = 0;
+    for (let b = 255; b >= 0; b--) {
+      acc += hist[b];
+      if (acc >= target) {
+        return Math.max(24, b * 4);
+      }
+    }
+    return 24;
+  };
+
+  const threshH = pickThreshold(histH, totalHPos);
+  const threshV = useVertical ? pickThreshold(histV, totalVPos) : 99999;
+
+  // 3. Extract compact centered point lists (max ~22k points per axis for <10ms execution)
+  const cx = aw * 0.5;
+  const cy = ah * 0.5;
+
+  const hCap = Math.min(24000, totalHPos + 1);
+  const hx = new Float32Array(hCap);
+  const hy = new Float32Array(hCap);
+  const hw = new Float32Array(hCap);
+  let hCount = 0;
+  let sumWH = 0;
+
+  const vCap = useVertical ? Math.min(24000, totalVPos + 1) : 1;
+  const vx = new Float32Array(vCap);
+  const vy = new Float32Array(vCap);
+  const vw = new Float32Array(vCap);
+  let vCount = 0;
+  let sumWV = 0;
+
+  for (let y = yMin; y < yMax; y++) {
+    const rowCurr = y * aw;
+    const dy = y - cy;
+    for (let x = xMin; x < xMax; x++) {
+      const idx = rowCurr + x;
+      const eh = ehMap[idx];
+      if (eh >= threshH && hCount < hCap) {
+        hx[hCount] = x - cx;
+        hy[hCount] = dy;
+        hw[hCount] = eh;
+        sumWH += eh;
+        hCount++;
+      }
+      if (useVertical) {
+        const ev = evMap[idx];
+        if (ev >= threshV && vCount < vCap) {
+          vx[vCount] = x - cx;
+          vy[vCount] = dy;
+          vw[vCount] = ev;
+          sumWV += ev;
+          vCount++;
+        }
+      }
+    }
+  }
+
+  const hasH = hCount >= 40 && sumWH > 0;
+  const hasV = useVertical && vCount >= 40 && sumWV > 0;
+  if (!hasH && !hasV) {
+    return { angle: 0, confidence: 0 };
+  }
+
+  // 4. Two-stage smooth directional projection (Radon energy with linear splatting)
+  const clampedMaxAngle = Math.max(2, Math.min(18, maxAngle));
+  const maxTan = Math.tan((clampedMaxAngle * Math.PI) / 180);
+  const projHLen = Math.ceil(ah + aw * maxTan + 8);
+  const offH = projHLen * 0.5;
+  const projH = new Float32Array(projHLen);
+
+  const projVLen = Math.ceil(aw + ah * maxTan + 8);
+  const offV = projVLen * 0.5;
+  const projV = new Float32Array(projVLen);
+
+  const invSumWH2 = hasH ? ah / (sumWH * sumWH) : 0;
+  const invSumWV2 = hasV ? aw / (sumWV * sumWV) : 0;
+
+  const scoreAngle = (deg: number): number => {
+    const t = Math.tan((deg * Math.PI) / 180);
+    let score = 0;
+
+    if (hasH) {
+      projH.fill(0);
+      for (let i = 0; i < hCount; i++) {
+        const pos = hy[i] - hx[i] * t + offH;
+        const b0 = pos | 0;
+        if (b0 >= 0 && b0 + 1 < projHLen) {
+          const frac = pos - b0;
+          const w = hw[i];
+          projH[b0] += w * (1 - frac);
+          projH[b0 + 1] += w * frac;
+        }
+      }
+      let energy = 0;
+      for (let b = 0; b < projHLen; b++) {
+        const val = projH[b];
+        energy += val * val;
+      }
+      score += energy * invSumWH2;
+    }
+
+    if (hasV) {
+      projV.fill(0);
+      for (let i = 0; i < vCount; i++) {
+        const pos = vx[i] + vy[i] * t + offV;
+        const b0 = pos | 0;
+        if (b0 >= 0 && b0 + 1 < projVLen) {
+          const frac = pos - b0;
+          const w = vw[i];
+          projV[b0] += w * (1 - frac);
+          projV[b0 + 1] += w * frac;
+        }
+      }
+      let energy = 0;
+      for (let b = 0; b < projVLen; b++) {
+        const val = projV[b];
+        energy += val * val;
+      }
+      score += energy * invSumWV2;
+    }
+
+    return score;
+  };
+
+  // Coarse scan every 0.4 degrees
+  const coarseStep = 0.4;
+  const coarseAngles: number[] = [];
+  const coarseScores: number[] = [];
+  for (let a = -clampedMaxAngle; a <= clampedMaxAngle + 1e-6; a += coarseStep) {
+    coarseAngles.push(a);
+    coarseScores.push(scoreAngle(a));
+  }
+
+  // Find top 2 well-separated coarse peaks
+  let peak1Idx = 0;
+  for (let i = 1; i < coarseScores.length; i++) {
+    if (coarseScores[i] > coarseScores[peak1Idx]) {
+      peak1Idx = i;
+    }
+  }
+  let peak2Idx = -1;
+  for (let i = 0; i < coarseScores.length; i++) {
+    if (Math.abs(coarseAngles[i] - coarseAngles[peak1Idx]) >= 1.2) {
+      if (peak2Idx === -1 || coarseScores[i] > coarseScores[peak2Idx]) {
+        peak2Idx = i;
+      }
+    }
+  }
+
+  // Fine scan every 0.05 degrees around the top candidates
+  const fineStep = 0.05;
+  let bestAngle = coarseAngles[peak1Idx];
+  let bestScore = coarseScores[peak1Idx];
+
+  const refineAround = (centerAngle: number) => {
+    const start = Math.max(-clampedMaxAngle, centerAngle - 0.6);
+    const end = Math.min(clampedMaxAngle, centerAngle + 0.6);
+    const fAngles: number[] = [];
+    const fScores: number[] = [];
+    for (let a = start; a <= end + 1e-6; a += fineStep) {
+      fAngles.push(a);
+      fScores.push(scoreAngle(a));
+    }
+    let localBest = 0;
+    for (let i = 1; i < fScores.length; i++) {
+      if (fScores[i] > fScores[localBest]) {
+        localBest = i;
+      }
+    }
+    let refinedAngle = fAngles[localBest];
+    const refinedScore = fScores[localBest];
+
+    // Parabolic sub-step interpolation for ultra-smooth angle readout
+    if (localBest > 0 && localBest < fScores.length - 1) {
+      const y1 = fScores[localBest - 1];
+      const y2 = fScores[localBest];
+      const y3 = fScores[localBest + 1];
+      const denom = y1 - 2 * y2 + y3;
+      if (Math.abs(denom) > 1e-12) {
+        const delta = 0.5 * ((y1 - y3) / denom);
+        if (delta > -0.5 && delta < 0.5) {
+          refinedAngle += delta * fineStep;
+        }
+      }
+    }
+
+    if (refinedScore > bestScore) {
+      bestScore = refinedScore;
+      bestAngle = refinedAngle;
+    }
+  };
+
+  refineAround(coarseAngles[peak1Idx]);
+  if (peak2Idx !== -1) {
+    refineAround(coarseAngles[peak2Idx]);
+  }
+
+  // Compute confidence from peak prominence over median baseline score
+  const sortedScores = [...coarseScores].sort((a, b) => a - b);
+  const medianScore = sortedScores[Math.floor(sortedScores.length / 2)] || 1e-9;
+  const ratio = bestScore / Math.max(1e-9, medianScore);
+  const confidence = Math.max(0, Math.min(100, Math.round((ratio - 1.03) * 145)));
+
+  if (confidence < 12) {
+    return { angle: 0, confidence };
+  }
+
+  return {
+    angle: Math.round(bestAngle * 100) / 100,
+    confidence,
+  };
+}
+
+/**
+ * Detects geometric skew angle(s) for either full page or independent left/right spread halves.
+ */
+export function detectDeskewAnglesRaw(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: DeskewOptions
+): DeskewDetectionResult {
+  const { pageMode, splitPosition, maxAngle, geometryMode, minAngleThreshold, manualOffset } = options;
+
+  const resolveApplied = (detected: number): number => {
+    const auto = Math.abs(detected) < minAngleThreshold ? 0 : detected;
+    return Math.round((auto + manualOffset) * 100) / 100;
+  };
+
+  if (pageMode === 'spread') {
+    const splitPx = Math.max(
+      32,
+      Math.min(width - 32, Math.round((splitPosition / 100) * width))
+    );
+    // Skip 5% near the physical center spine to avoid curved crease interference
+    const leftEst = detectRegionGeometricSkew(
+      data,
+      width,
+      height,
+      0,
+      splitPx,
+      maxAngle,
+      geometryMode,
+      0.03,
+      0.055
+    );
+    const rightEst = detectRegionGeometricSkew(
+      data,
+      width,
+      height,
+      splitPx,
+      width,
+      maxAngle,
+      geometryMode,
+      0.055,
+      0.03
+    );
+
+    const avgAngle = Math.round(((leftEst.angle + rightEst.angle) / 2) * 100) / 100;
+    const appliedLeft = resolveApplied(leftEst.angle);
+    const appliedRight = resolveApplied(rightEst.angle);
+
+    return {
+      angle: avgAngle,
+      leftAngle: leftEst.angle,
+      rightAngle: rightEst.angle,
+      confidence: Math.round((leftEst.confidence + rightEst.confidence) / 2),
+      appliedAngle: Math.round(((appliedLeft + appliedRight) / 2) * 100) / 100,
+      appliedLeftAngle: appliedLeft,
+      appliedRightAngle: appliedRight,
+    };
+  }
+
+  const fullEst = detectRegionGeometricSkew(
+    data,
+    width,
+    height,
+    0,
+    width,
+    maxAngle,
+    geometryMode,
+    0.03,
+    0.03
+  );
+
+  return {
+    angle: fullEst.angle,
+    confidence: fullEst.confidence,
+    appliedAngle: resolveApplied(fullEst.angle),
+  };
+}
+
+/**
+ * Rotates a rectangular sub-region [rx0, rx1) x [0, height) counter-clockwise by `clockwiseTiltDeg`
+ * using bilinear interpolation, filling out-of-bounds areas with pure white (255, 255, 255).
+ */
+function rotateRegionBilinear(
+  src: Uint8ClampedArray,
+  dst: Uint8ClampedArray,
+  imgWidth: number,
+  imgHeight: number,
+  rx0: number,
+  rx1: number,
+  clockwiseTiltDeg: number,
+  autoCrop: boolean
+): void {
+  const rw = rx1 - rx0;
+  if (Math.abs(clockwiseTiltDeg) < 0.02) {
+    // Straight copy (zero resampling blur for already-straight pages)
+    for (let y = 0; y < imgHeight; y++) {
+      const rowStart = (y * imgWidth + rx0) * 4;
+      const rowEnd = (y * imgWidth + rx1) * 4;
+      dst.set(src.subarray(rowStart, rowEnd), rowStart);
+    }
+    return;
+  }
+
+  const rad = (clockwiseTiltDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  const cx = rx0 + (rw - 1) * 0.5;
+  const cy = (imgHeight - 1) * 0.5;
+
+  let invScale = 1.0;
+  if (autoCrop) {
+    const absSin = Math.abs(sinA);
+    const insetX = Math.min(rw * 0.08, imgHeight * absSin * 0.52);
+    const insetY = Math.min(imgHeight * 0.08, rw * absSin * 0.52);
+    const zoomX = rw / Math.max(1, rw - 2 * insetX);
+    const zoomY = imgHeight / Math.max(1, imgHeight - 2 * insetY);
+    invScale = 1 / Math.max(zoomX, zoomY);
+  }
+
+  const maxSX = rx1 - 1;
+  const maxSY = imgHeight - 1;
+  const cosS = cosA * invScale;
+  const sinS = sinA * invScale;
+
+  for (let y = 0; y < imgHeight; y++) {
+    const dy = y - cy;
+    const baseSX = cx - dy * sinS;
+    const baseSY = cy + dy * cosS;
+    let dstIdx = (y * imgWidth + rx0) * 4;
+
+    for (let x = rx0; x < rx1; x++, dstIdx += 4) {
+      const dx = x - cx;
+      const sx = baseSX + dx * cosS;
+      const sy = baseSY + dx * sinS;
+
+      if (sx < rx0 || sx > maxSX || sy < 0 || sy > maxSY) {
+        // Pure white fill for rotated corner margins
+        dst[dstIdx] = 255;
+        dst[dstIdx + 1] = 255;
+        dst[dstIdx + 2] = 255;
+        dst[dstIdx + 3] = 255;
+        continue;
+      }
+
+      const x0 = sx | 0;
+      const y0 = sy | 0;
+      const x1 = x0 < maxSX ? x0 + 1 : maxSX;
+      const y1 = y0 < maxSY ? y0 + 1 : maxSY;
+      const fx = sx - x0;
+      const fy = sy - y0;
+      const fx1 = 1 - fx;
+      const fy1 = 1 - fy;
+
+      const w00 = fx1 * fy1;
+      const w10 = fx * fy1;
+      const w01 = fx1 * fy;
+      const w11 = fx * fy;
+
+      const i00 = (y0 * imgWidth + x0) * 4;
+      const i10 = (y0 * imgWidth + x1) * 4;
+      const i01 = (y1 * imgWidth + x0) * 4;
+      const i11 = (y1 * imgWidth + x1) * 4;
+
+      dst[dstIdx] = (src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11 + 0.5) | 0;
+      dst[dstIdx + 1] = (src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11 + 0.5) | 0;
+      dst[dstIdx + 2] = (src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11 + 0.5) | 0;
+      dst[dstIdx + 3] = 255;
+    }
+  }
+}
+
+/**
+ * Applies deskew rotation using precomputed detection result (used by live preview
+ * so manual offset & autoCrop updates are instantaneous).
+ */
+export function applyDeskewWithAnglesRaw(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  detection: DeskewDetectionResult,
+  options: DeskewOptions
+): void {
+  const { pageMode, splitPosition, autoCrop } = options;
+
+  if (pageMode === 'spread') {
+    const leftDeg = detection.appliedLeftAngle ?? 0;
+    const rightDeg = detection.appliedRightAngle ?? 0;
+    if (Math.abs(leftDeg) < 0.02 && Math.abs(rightDeg) < 0.02) {
+      return;
+    }
+    const splitPx = Math.max(32, Math.min(width - 32, Math.round((splitPosition / 100) * width)));
+    const srcCopy = new Uint8ClampedArray(data);
+    rotateRegionBilinear(srcCopy, data, width, height, 0, splitPx, leftDeg, autoCrop);
+    rotateRegionBilinear(srcCopy, data, width, height, splitPx, width, rightDeg, autoCrop);
+    return;
+  }
+
+  const deg = detection.appliedAngle;
+  if (Math.abs(deg) < 0.02) {
+    return;
+  }
+  const srcCopy = new Uint8ClampedArray(data);
+  rotateRegionBilinear(srcCopy, data, width, height, 0, width, deg, autoCrop);
+}
+
+/**
+ * Full one-step automatic geometric deskew (detect + bilinear rotate with white fill).
+ * Runs identically in preview and inside multi-core Web Workers.
+ */
+export function applyAutoDeskewRaw(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: DeskewOptions
+): DeskewDetectionResult {
+  const detection = detectDeskewAnglesRaw(data, width, height, options);
+  applyDeskewWithAnglesRaw(data, width, height, detection, options);
+  return detection;
+}
+
+export function detectDeskewAngles(
+  imageData: ImageData,
+  options: DeskewOptions
+): DeskewDetectionResult {
+  return detectDeskewAnglesRaw(imageData.data, imageData.width, imageData.height, options);
+}
+
+export function applyDeskewWithAngles(
+  imageData: ImageData,
+  detection: DeskewDetectionResult,
+  options: DeskewOptions
+): ImageData {
+  applyDeskewWithAnglesRaw(imageData.data, imageData.width, imageData.height, detection, options);
+  return imageData;
+}
+
