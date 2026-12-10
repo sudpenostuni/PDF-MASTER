@@ -27,15 +27,15 @@ export interface ShadowRemovalOptions {
 
 export const DEFAULT_SHADOW_REMOVAL_OPTIONS: ShadowRemovalOptions = {
   strength: 85,
-  whiteCleanup: 55,
-  inkContrast: 35,
-  detailMode: 'standard',
-  keepColor: true,
+  whiteCleanup: 27,
+  inkContrast: 90,
+  detailMode: 'fine',
+  keepColor: false,
   cleanCenterGutter: false,
   gutterPosition: 50,
   gutterWidth: 2.5,
   qualityMode: 'original',
-  cpuPower: 'fast',
+  cpuPower: 'max',
 };
 
 function morph1DHorizontal(

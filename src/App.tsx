@@ -19,7 +19,7 @@ import {
 } from '@dnd-kit/sortable';
 import { pdfjs } from 'react-pdf';
 import { v4 as uuidv4 } from 'uuid';
-import { Plus, FileUp, Download, FilePlus, Trash, Columns, Book, LayoutGrid, BookOpen, SunMedium, CheckSquare, Square, Copy, Trash2, Sparkles, BookOpenCheck, Maximize2, Undo2, Ruler } from 'lucide-react';
+import { Plus, FileUp, Download, FilePlus, Trash, Columns, Book, LayoutGrid, BookOpen, SunMedium, CheckSquare, Square, Copy, Trash2, Sparkles, BookOpenCheck, Maximize2, Undo2, Ruler, Files, LockOpen, Lock } from 'lucide-react';
 
 import { loadPDF, loadPDFFromBytes, generateMergedPDF, splitPDFPages, reorderPagesForBooklet, lightenPages, compressPDF, processPages, createTwoUpPDF, convertGraphicDesignToBooklet, whitenPaperPages, removeBindingShadowPages, deskewPages, type ShadowRemovalOptions, type DeskewOptions, type CpuPowerMode, type PageItem, type PDFFile } from '@/lib/pdf-utils';
 import { SortablePage } from '@/components/SortablePage';
@@ -30,6 +30,9 @@ import { CompressionModal, type CompressionMode } from '@/components/Compression
 import { WhitenModal } from '@/components/WhitenModal';
 import { RemoveShadowModal } from '@/components/RemoveShadowModal';
 import { DeskewModal } from '@/components/DeskewModal';
+import { MergePdfModal } from '@/components/MergePdfModal';
+import { UnlockPdfModal } from '@/components/UnlockPdfModal';
+import { ProtectPdfModal } from '@/components/ProtectPdfModal';
 import { PageViewerModal } from '@/components/PageViewerModal';
 import { cn } from '@/lib/utils';
 import { SplitConfig } from '@/lib/pdf-utils';
@@ -148,6 +151,9 @@ export default function PDFEditor() {
   const [isWhitenModalOpen, setIsWhitenModalOpen] = useState(false);
   const [isShadowModalOpen, setIsShadowModalOpen] = useState(false);
   const [isDeskewModalOpen, setIsDeskewModalOpen] = useState(false);
+  const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
+  const [isUnlockModalOpen, setIsUnlockModalOpen] = useState(false);
+  const [isProtectModalOpen, setIsProtectModalOpen] = useState(false);
   const [viewerPageIndex, setViewerPageIndex] = useState<number | null>(null);
   const shadowModalPages = useMemo(
     () => (selectedPages.size > 0 ? pages.filter(p => selectedPages.has(p.id)) : pages),
@@ -187,7 +193,16 @@ export default function PDFEditor() {
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
           return;
         }
-        if (undoStack.length > 0 && !isSplitModalOpen && !isShadowModalOpen && !isWhitenModalOpen && !isDeskewModalOpen) {
+        if (
+          undoStack.length > 0 &&
+          !isSplitModalOpen &&
+          !isShadowModalOpen &&
+          !isWhitenModalOpen &&
+          !isDeskewModalOpen &&
+          !isMergeModalOpen &&
+          !isUnlockModalOpen &&
+          !isProtectModalOpen
+        ) {
           e.preventDefault();
           handleUndo();
         }
@@ -195,7 +210,17 @@ export default function PDFEditor() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, undoStack.length, isSplitModalOpen, isShadowModalOpen, isWhitenModalOpen, isDeskewModalOpen]);
+  }, [
+    handleUndo,
+    undoStack.length,
+    isSplitModalOpen,
+    isShadowModalOpen,
+    isWhitenModalOpen,
+    isDeskewModalOpen,
+    isMergeModalOpen,
+    isUnlockModalOpen,
+    isProtectModalOpen,
+  ]);
   
   const [compressionModalState, setCompressionModalState] = useState<{
     isOpen: boolean;
@@ -970,6 +995,53 @@ export default function PDFEditor() {
     }
   };
 
+  const handleGetWorkspacePdfForMerge = async () => {
+    const mergedBytes = await generateMergedPDF(files, pages);
+    const firstFile = files.find((f) => f.id === pages[0]?.fileId);
+    const name = firstFile ? firstFile.name : 'Documento_corrente.pdf';
+    return {
+      name,
+      data: mergedBytes.slice().buffer,
+      pageCount: pages.length,
+    };
+  };
+
+  const handleGetWorkspacePdfForProtect = async () => {
+    const targetPages = selectedPages.size > 0
+      ? pages.filter((p) => selectedPages.has(p.id))
+      : pages;
+    const mergedBytes = await generateMergedPDF(files, targetPages);
+    const firstFile = files.find((f) => f.id === targetPages[0]?.fileId);
+    const name = firstFile ? firstFile.name : 'Documento.pdf';
+    return {
+      name,
+      data: mergedBytes.slice().buffer,
+    };
+  };
+
+  const handleOpenExternalPdfInWorkspace = async (bytes: Uint8Array, fileName: string) => {
+    const newFile = await loadPDFFromBytes(bytes.slice().buffer, fileName);
+    const newPages: PageItem[] = [];
+    for (let i = 0; i < newFile.pageCount; i++) {
+      newPages.push({
+        id: uuidv4(),
+        fileId: newFile.id,
+        pageIndex: i,
+        rotation: 0,
+      });
+    }
+
+    saveUndoSnapshot();
+    setFiles((prev) => [...prev, newFile]);
+    setPages((prev) => [...prev, ...newPages]);
+    setSelectedPages(new Set());
+    setPopupState({
+      isOpen: true,
+      status: 'success',
+      message: `Aperto "${fileName}" (${newFile.pageCount} pagine) nell'area di lavoro!`,
+    });
+  };
+
   const handleTwoUp = async () => {
     if (pages.length === 0) return;
 
@@ -1240,6 +1312,10 @@ export default function PDFEditor() {
     {
       title: 'Strumenti',
       items: [
+        { label: 'Unisci PDF...', icon: <Files className="w-4 h-4 text-blue-600" />, onClick: () => setIsMergeModalOpen(true) },
+        { label: 'Sblocca PDF...', icon: <LockOpen className="w-4 h-4 text-amber-600" />, onClick: () => setIsUnlockModalOpen(true) },
+        { label: 'Proteggi con Password...', icon: <Lock className="w-4 h-4 text-rose-600" />, onClick: () => setIsProtectModalOpen(true) },
+        { divider: true },
         { label: 'Dividi Pagine', icon: <Columns className="w-4 h-4" />, onClick: handleSplitPages, disabled: pages.length === 0 },
         { label: 'Riorganizza per Opuscolo', icon: <Book className="w-4 h-4" />, onClick: handleBookletReorder, disabled: pages.length === 0 },
         { label: 'Prepara da App Grafica (Affinity/InDesign)', icon: <Component className="w-4 h-4 text-purple-600" />, onClick: handleGraphicDesignBatch, disabled: pages.length === 0 },
@@ -1315,6 +1391,16 @@ export default function PDFEditor() {
           </button>
           <button onClick={() => setIsDeskewModalOpen(true)} disabled={pages.length === 0} className="p-2 text-emerald-600 hover:bg-emerald-50 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed" title="Raddrizza Pagine (Auto-Deskew)">
             <Ruler className="w-4 h-4" />
+          </button>
+          <div className="h-6 w-px bg-slate-200 mx-1" />
+          <button onClick={() => setIsMergeModalOpen(true)} className="p-2 text-blue-600 hover:bg-blue-50 rounded-md transition-colors" title="Unisci PDF">
+            <Files className="w-4 h-4" />
+          </button>
+          <button onClick={() => setIsUnlockModalOpen(true)} className="p-2 text-amber-600 hover:bg-amber-50 rounded-md transition-colors" title="Sblocca PDF">
+            <LockOpen className="w-4 h-4" />
+          </button>
+          <button onClick={() => setIsProtectModalOpen(true)} className="p-2 text-rose-600 hover:bg-rose-50 rounded-md transition-colors" title="Proteggi PDF con Password">
+            <Lock className="w-4 h-4" />
           </button>
           <div className="h-6 w-px bg-slate-200 mx-1" />
           <div className="flex bg-slate-100 p-0.5 rounded-md">
@@ -1467,6 +1553,30 @@ export default function PDFEditor() {
         selectedPagesCount={selectedPages.size}
         onConfirm={handleDeskewPages}
         onCancel={() => setIsDeskewModalOpen(false)}
+      />
+
+      <MergePdfModal
+        isOpen={isMergeModalOpen}
+        hasWorkspacePages={pages.length > 0}
+        workspacePageCount={pages.length}
+        onGetWorkspacePdf={handleGetWorkspacePdfForMerge}
+        onOpenInWorkspace={handleOpenExternalPdfInWorkspace}
+        onClose={() => setIsMergeModalOpen(false)}
+      />
+
+      <UnlockPdfModal
+        isOpen={isUnlockModalOpen}
+        onOpenInWorkspace={handleOpenExternalPdfInWorkspace}
+        onClose={() => setIsUnlockModalOpen(false)}
+      />
+
+      <ProtectPdfModal
+        isOpen={isProtectModalOpen}
+        hasWorkspacePages={pages.length > 0}
+        workspacePageCount={pages.length}
+        selectedPagesCount={selectedPages.size}
+        onGetWorkspacePdf={handleGetWorkspacePdfForProtect}
+        onClose={() => setIsProtectModalOpen(false)}
       />
 
       <PageViewerModal
