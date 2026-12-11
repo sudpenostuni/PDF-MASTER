@@ -1341,7 +1341,7 @@ export default function PDFEditor() {
           <MenuBar menus={menus} />
           
           <div className="flex items-center gap-2 px-2">
-            <span className="text-sm font-bold text-slate-700">PDF Master</span>
+            <span className="text-sm font-bold text-slate-700">Gestione PDF</span>
             <div className="flex flex-col items-center justify-center w-7 h-7 rounded-full bg-yellow-400 text-blue-800 font-black leading-[0.85] text-[8px] shadow-sm">
               <span>SUD</span>
               <span>PEN</span>
@@ -1461,9 +1461,25 @@ export default function PDFEditor() {
               Carica più file per unire, riordinare, ruotare o aggiungere pagine vuote.
               Tutto avviene nel tuo browser.
             </p>
-            <button className="px-6 py-3 bg-indigo-600 text-white font-medium rounded-xl shadow-md hover:bg-indigo-700 transition-colors">
-              Seleziona file PDF
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                className="px-6 py-3 bg-indigo-600 text-white font-medium rounded-xl shadow-md hover:bg-indigo-700 transition-colors cursor-pointer"
+              >
+                Seleziona file PDF
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsMergeModalOpen(true);
+                }}
+                className="flex items-center gap-2 px-6 py-3 bg-white text-blue-700 border-2 border-blue-200 font-medium rounded-xl shadow-sm hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer"
+              >
+                <Files className="w-5 h-5" />
+                Unisci PDF
+              </button>
+            </div>
           </div>
         ) : (
           <div className="space-y-8">
