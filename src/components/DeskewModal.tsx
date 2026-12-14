@@ -108,18 +108,21 @@ export function DeskewModal({
         if (cancelled) return;
 
         const baseVp = page.getViewport({ scale: 1.0, rotation: pageItem.rotation || 0 });
-        const maxPreviewDim = 1600;
-        const scale = Math.min(2.2, maxPreviewDim / Math.max(baseVp.width, baseVp.height));
+        const maxPreviewDim = 1100;
+        const scale = Math.min(1.8, maxPreviewDim / Math.max(baseVp.width, baseVp.height));
         const viewport = page.getViewport({ scale, rotation: pageItem.rotation || 0 });
 
-        const w = Math.round(viewport.width);
-        const h = Math.round(viewport.height);
+        const w = Math.max(1, Math.round(viewport.width));
+        const h = Math.max(1, Math.round(viewport.height));
 
         const offscreen = document.createElement('canvas');
         offscreen.width = w;
         offscreen.height = h;
-        const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+        const offCtx = offscreen.getContext('2d', { willReadFrequently: true, alpha: false });
         if (!offCtx) return;
+
+        offCtx.fillStyle = '#ffffff';
+        offCtx.fillRect(0, 0, w, h);
 
         await (page.render as any)({ canvasContext: offCtx, viewport }).promise;
         if (cancelled) return;
@@ -884,28 +887,42 @@ export function DeskewModal({
                 <div className="text-xs font-medium text-slate-700 mb-1.5">
                   Qualità elaborazione
                 </div>
-                <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-lg">
+                <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg">
                   <button
                     onClick={() => updateOption('qualityMode', 'original')}
                     className={cn(
-                      'py-1.5 text-xs font-medium rounded-md transition-all',
+                      'py-1.5 px-1 text-xs font-medium rounded-md transition-all flex flex-col items-center leading-tight',
                       (options.qualityMode ?? 'original') === 'original'
                         ? 'bg-white text-emerald-700 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     )}
                   >
-                    Originale (1:1)
+                    <span>Originale</span>
+                    <span className="text-[10px] opacity-75">1:1</span>
                   </button>
                   <button
                     onClick={() => updateOption('qualityMode', 'compact')}
                     className={cn(
-                      'py-1.5 text-xs font-medium rounded-md transition-all',
+                      'py-1.5 px-1 text-xs font-medium rounded-md transition-all flex flex-col items-center leading-tight',
                       options.qualityMode === 'compact'
                         ? 'bg-white text-emerald-700 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     )}
                   >
-                    Compatta (Veloce)
+                    <span>Compatta</span>
+                    <span className="text-[10px] opacity-75">Veloce</span>
+                  </button>
+                  <button
+                    onClick={() => updateOption('qualityMode', 'fast_draft')}
+                    className={cn(
+                      'py-1.5 px-1 text-xs font-medium rounded-md transition-all flex flex-col items-center leading-tight',
+                      options.qualityMode === 'fast_draft'
+                        ? 'bg-white text-emerald-700 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    <span>Ultra-Veloce</span>
+                    <span className="text-[10px] opacity-75">Leggera</span>
                   </button>
                 </div>
               </div>
@@ -918,7 +935,7 @@ export function DeskewModal({
                     Potenza CPU (Batch Parallelo)
                   </span>
                   <span className="text-[11px] font-mono text-emerald-700 font-semibold">
-                    {getWorkerCountForMode(options.cpuPower ?? 'fast')} core
+                    {getWorkerCountForMode(options.cpuPower ?? 'max')} core
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg">
@@ -928,13 +945,15 @@ export function DeskewModal({
                       onClick={() => updateOption('cpuPower', m.id)}
                       className={cn(
                         'py-1.5 px-1 text-xs font-medium rounded-md transition-all flex flex-col items-center leading-tight',
-                        (options.cpuPower ?? 'fast') === m.id
+                        (options.cpuPower ?? 'max') === m.id
                           ? 'bg-white text-emerald-700 shadow-sm'
                           : 'text-slate-600 hover:text-slate-900'
                       )}
                     >
                       <span>{m.label}</span>
-                      <span className="text-[10px] opacity-75 font-mono">{m.cores} core</span>
+                      <span className="text-[10px] opacity-75 font-mono">
+                        {m.id === 'max' ? `${m.cores} (tutti)` : `${m.cores} core`}
+                      </span>
                     </button>
                   ))}
                 </div>

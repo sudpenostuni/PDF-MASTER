@@ -21,7 +21,12 @@ import {
   ImageWorkerPool,
   getHardwareCores,
   getWorkerCountForMode,
+  getDeviceMemoryGB,
 } from './worker-pool';
+import {
+  setThumbnailRenderingPaused,
+  clearThumbnailCache,
+} from './thumbnail-cache';
 
 export {
   type ShadowDetailMode,
@@ -39,6 +44,8 @@ export {
   applyDeskewWithAngles,
   getHardwareCores,
   getWorkerCountForMode,
+  getDeviceMemoryGB,
+  clearThumbnailCache,
 };
 
 const MAX_CANVAS_DIMENSION = 4400; // Safe high-res cap (~300+ DPI even on A3)
@@ -518,10 +525,10 @@ interface ParallelPageResult {
 }
 
 /**
- * Shared multi-core bounded-concurrency PDF page batch processor.
- * Renders pages at native 1:1 (or fixed) scale on the main thread, immediately
- * releases canvas memory, and dispatches pixel processing + JPEG encoding across
- * a pool of Web Workers with zero-copy ArrayBuffer transfers.
+ * Shared full-core bounded-concurrency PDF page batch processor.
+ * Runs multiple parallel PDF.js decoding workers (producers) feeding a full-core
+ * Web Worker image-processing & JPEG-encoding pool (consumers) with zero-copy
+ * ArrayBuffer transfers, while pausing background UI thumbnail rendering.
  */
 async function runParallelPageBatch(
   files: PDFFile[],
@@ -543,12 +550,16 @@ async function runParallelPageBatch(
 
   const nonBlankCount = pagesToProcess.filter((p) => !p.isBlank).length;
   const pool = new ImageWorkerPool(config.cpuPower, Math.max(1, nonBlankCount));
-  const pdfDocsCache: Record<string, any> = {};
+  const filesById = new Map<string, PDFFile>(files.map((f) => [f.id, f]));
   const pdfLibCache: Record<string, PDFDocument> = {};
   const results: (ParallelPageResult | null)[] = new Array(total).fill(null);
   const inFlight = new Set<Promise<void>>();
+  const allSlotDocs: any[] = [];
+  const allPdfWorkers: any[] = [];
 
   let completedCount = 0;
+  let abortedError: unknown = null;
+
   const reportProgress = () => {
     completedCount++;
     if (onProgress) {
@@ -565,102 +576,202 @@ async function runParallelPageBatch(
     onProgress(0, 0, total, pool.workerCount);
   }
 
+  // Pause background UI thumbnail work so 100% of CPU & memory bandwidth goes to batch processing
+  setThumbnailRenderingPaused(true);
+
   try {
-    for (let idx = 0; idx < total; idx++) {
-      const pageItem = pagesToProcess[idx];
-
-      if (pageItem.isBlank) {
-        results[idx] = { isBlank: true, width: 0, height: 0, rotation: 0 };
-        reportProgress();
-        continue;
-      }
-
-      const file = files.find((f) => f.id === pageItem.fileId);
-      if (!file) {
-        reportProgress();
-        continue;
-      }
-
-      if (!pdfDocsCache[file.id]) {
-        // Pass a slice copy so pdfjs worker transfer never detaches file.data
-        pdfDocsCache[file.id] = await pdfjs.getDocument({ data: file.data.slice(0) }).promise;
-      }
-      if (config.useNativeScale && !pdfLibCache[file.id]) {
-        pdfLibCache[file.id] = await PDFDocument.load(file.data);
-      }
-
-      // Bounded backpressure: keep at most `pool.workerCount` full-res RGBA pages in flight
-      while (inFlight.size >= pool.workerCount) {
-        await Promise.race(inFlight);
-      }
-
-      const pdfDoc = pdfDocsCache[file.id];
-      const page = await pdfDoc.getPage(pageItem.pageIndex + 1);
-      const originalViewport = page.getViewport({ scale: 1.0 });
-
-      const renderScale = config.useNativeScale
-        ? getNativePageScale(
-            pdfLibCache[file.id],
-            pageItem.pageIndex,
-            originalViewport.width,
-            originalViewport.height
-          )
-        : (config.fixedScale ?? 1.5);
-      const viewport = page.getViewport({ scale: renderScale });
-
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) throw new Error('Canvas context not available');
-
-      const w = Math.round(viewport.width);
-      const h = Math.round(viewport.height);
-      canvas.width = w;
-      canvas.height = h;
-
-      await (page.render as any)({ canvasContext: ctx, viewport }).promise;
-      const imageData = ctx.getImageData(0, 0, w, h);
-
-      // Immediately release canvas RAM before transferring RGBA buffer to worker
-      canvas.width = 0;
-      canvas.height = 0;
-
-      const pageIdx = idx;
-      const pageW = originalViewport.width;
-      const pageH = originalViewport.height;
-      const pageRot = pageItem.rotation;
-
-      const tracked: Promise<void> = pool
-        .submit(imageData.data.buffer, w, h, config.jpegQuality, config.task)
-        .then((jpegBytes) => {
-          results[pageIdx] = {
-            isBlank: false,
-            width: pageW,
-            height: pageH,
-            rotation: pageRot,
-            jpegBytes,
-          };
-          reportProgress();
-        })
-        .finally(() => {
-          inFlight.delete(tracked);
-        });
-
-      inFlight.add(tracked);
-
-      // Yield briefly to keep UI responsive during heavy rendering
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    // Identify unique referenced files once to preload pdf-lib metadata & size memory budget
+    const referencedFiles = new Map<string, PDFFile>();
+    for (const p of pagesToProcess) {
+      if (p.isBlank) continue;
+      const f = filesById.get(p.fileId);
+      if (f) referencedFiles.set(f.id, f);
     }
 
-    await Promise.all(inFlight);
+    if (config.useNativeScale) {
+      await Promise.all(
+        Array.from(referencedFiles.values()).map(async (f) => {
+          pdfLibCache[f.id] = await PDFDocument.load(f.data);
+        })
+      );
+    }
+
+    // Scale parallel PDF.js decoding slots based on CPU cores and source PDF memory footprint
+    let totalSourceBytes = 0;
+    for (const f of referencedFiles.values()) {
+      totalSourceBytes += f.data.byteLength;
+    }
+    const deviceMemGB = getDeviceMemoryGB();
+    const bufferBudgetBytes =
+      deviceMemGB !== null
+        ? Math.max(192, Math.min(512, Math.round(deviceMemGB * 64))) * 1024 * 1024
+        : 256 * 1024 * 1024;
+    const memBudgetSlots =
+      totalSourceBytes > 0
+        ? Math.max(2, Math.floor(bufferBudgetBytes / totalSourceBytes))
+        : 6;
+    const renderSlotCount = Math.max(
+      1,
+      Math.min(6, memBudgetSlots, Math.ceil(pool.workerCount / 2), Math.max(1, nonBlankCount))
+    );
+
+    const inFlightLimit = pool.workerCount + renderSlotCount;
+    let nextIndex = 0;
+
+    const runProducerSlot = async (slotId: number) => {
+      let pdfWorker: any = undefined;
+      if (renderSlotCount > 1 && typeof pdfjs.PDFWorker === 'function') {
+        try {
+          pdfWorker = new pdfjs.PDFWorker();
+          allPdfWorkers.push(pdfWorker);
+        } catch {
+          pdfWorker = undefined;
+        }
+      }
+
+      const slotDocs: Record<string, any> = {};
+
+      while (!abortedError) {
+        const idx = nextIndex++;
+        if (idx >= total) break;
+
+        const pageItem = pagesToProcess[idx];
+
+        if (pageItem.isBlank) {
+          results[idx] = { isBlank: true, width: 0, height: 0, rotation: 0 };
+          reportProgress();
+          continue;
+        }
+
+        const file = filesById.get(pageItem.fileId);
+        if (!file) {
+          reportProgress();
+          continue;
+        }
+
+        if (!slotDocs[file.id]) {
+          // Pass a slice copy so pdfjs worker transfer never detaches file.data
+          const doc = await pdfjs.getDocument({
+            data: file.data.slice(0),
+            worker: pdfWorker,
+            disableAutoFetch: true,
+            disableStream: true,
+          }).promise;
+          slotDocs[file.id] = doc;
+          allSlotDocs.push(doc);
+        }
+
+        // Bounded backpressure: keep workers saturated without unbounded RGBA RAM growth
+        while (inFlight.size >= inFlightLimit && !abortedError) {
+          await Promise.race(inFlight).catch(() => {
+            // Error captured via abortedError
+          });
+        }
+        if (abortedError) break;
+
+        const pdfDoc = slotDocs[file.id];
+        const page = await pdfDoc.getPage(pageItem.pageIndex + 1);
+        const originalViewport = page.getViewport({ scale: 1.0 });
+
+        const renderScale = config.useNativeScale
+          ? getNativePageScale(
+              pdfLibCache[file.id],
+              pageItem.pageIndex,
+              originalViewport.width,
+              originalViewport.height
+            )
+          : (config.fixedScale ?? 1.5);
+        const viewport = page.getViewport({ scale: renderScale });
+
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true, alpha: false });
+        if (!ctx) throw new Error('Canvas context not available');
+
+        const w = Math.max(1, Math.round(viewport.width));
+        const h = Math.max(1, Math.round(viewport.height));
+        canvas.width = w;
+        canvas.height = h;
+
+        // alpha: false initializes canvas to black, so pre-fill white paper background
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+
+        await (page.render as any)({ canvasContext: ctx, viewport }).promise;
+        const imageData = ctx.getImageData(0, 0, w, h);
+
+        // Immediately release canvas & PDF.js page resources before transferring RGBA buffer
+        canvas.width = 0;
+        canvas.height = 0;
+        try {
+          page.cleanup();
+        } catch {
+          // ignore
+        }
+
+        if (abortedError) break;
+
+        const pageIdx = idx;
+        const pageW = originalViewport.width;
+        const pageH = originalViewport.height;
+        const pageRot = pageItem.rotation;
+
+        const tracked: Promise<void> = pool
+          .submit(imageData.data.buffer, w, h, config.jpegQuality, config.task)
+          .then((jpegBytes) => {
+            results[pageIdx] = {
+              isBlank: false,
+              width: pageW,
+              height: pageH,
+              rotation: pageRot,
+              jpegBytes,
+            };
+            reportProgress();
+          })
+          .catch((err) => {
+            if (!abortedError) abortedError = err;
+          })
+          .finally(() => {
+            inFlight.delete(tracked);
+          });
+
+        inFlight.add(tracked);
+      }
+    };
+
+    const producerPromises: Promise<void>[] = [];
+    for (let s = 0; s < renderSlotCount; s++) {
+      producerPromises.push(
+        runProducerSlot(s).catch((err) => {
+          if (!abortedError) abortedError = err;
+        })
+      );
+    }
+
+    await Promise.all(producerPromises);
+    await Promise.allSettled(inFlight);
+
+    if (abortedError) {
+      throw abortedError;
+    }
   } finally {
     pool.terminate();
-    for (const doc of Object.values(pdfDocsCache)) {
+    await Promise.allSettled(
+      allSlotDocs.map(async (doc) => {
+        try {
+          await doc.destroy();
+        } catch {
+          // ignore destroy errors
+        }
+      })
+    );
+    for (const worker of allPdfWorkers) {
       try {
-        await doc.destroy();
+        worker.destroy();
       } catch {
-        // ignore destroy errors
+        // ignore worker destroy errors
       }
     }
+    setThumbnailRenderingPaused(false);
   }
 
   const mergedPdf = await PDFDocument.create();
@@ -699,7 +810,7 @@ export async function processPages(
   pagesToProcess: PageItem[],
   mode: 'compress' | 'grayscale' | 'bw',
   onProgress?: (progress: number, current: number, total: number, workerCount: number) => void,
-  cpuPower: CpuPowerMode = 'fast'
+  cpuPower: CpuPowerMode = 'max'
 ): Promise<Uint8Array> {
   return runParallelPageBatch(
     files,
@@ -833,7 +944,7 @@ export async function whitenPaperPages(
   level: number, // 1 to 4
   keepColor: boolean,
   onProgress?: (progress: number, current: number, total: number, workerCount: number) => void,
-  cpuPower: CpuPowerMode = 'fast'
+  cpuPower: CpuPowerMode = 'max'
 ): Promise<Uint8Array> {
   return runParallelPageBatch(
     files,
@@ -848,6 +959,20 @@ export async function whitenPaperPages(
   );
 }
 
+function getBatchQualityParams(qualityMode: ShadowOutputQuality): {
+  useNativeScale: boolean;
+  fixedScale: number;
+  jpegQuality: number;
+} {
+  if (qualityMode === 'fast_draft') {
+    return { useNativeScale: false, fixedScale: 1.15, jpegQuality: 0.78 };
+  }
+  if (qualityMode === 'compact') {
+    return { useNativeScale: false, fixedScale: 1.5, jpegQuality: 0.85 };
+  }
+  return { useNativeScale: true, fixedScale: 1.5, jpegQuality: HIGH_QUALITY_JPEG };
+}
+
 export async function removeBindingShadowPages(
   files: PDFFile[],
   pagesToProcess: PageItem[],
@@ -855,16 +980,15 @@ export async function removeBindingShadowPages(
   onProgress?: (progress: number, current: number, total: number, workerCount: number) => void
 ): Promise<Uint8Array> {
   const qualityMode = options.qualityMode ?? 'original';
-  const cpuPower = options.cpuPower ?? 'fast';
+  const cpuPower = options.cpuPower ?? 'max';
+  const qualityParams = getBatchQualityParams(qualityMode);
 
   return runParallelPageBatch(
     files,
     pagesToProcess,
     {
       cpuPower,
-      useNativeScale: qualityMode === 'original',
-      fixedScale: 1.5,
-      jpegQuality: qualityMode === 'compact' ? 0.85 : HIGH_QUALITY_JPEG,
+      ...qualityParams,
       task: { kind: 'shadow', options },
     },
     onProgress
@@ -878,16 +1002,15 @@ export async function deskewPages(
   onProgress?: (progress: number, current: number, total: number, workerCount: number) => void
 ): Promise<Uint8Array> {
   const qualityMode = options.qualityMode ?? 'original';
-  const cpuPower = options.cpuPower ?? 'fast';
+  const cpuPower = options.cpuPower ?? 'max';
+  const qualityParams = getBatchQualityParams(qualityMode);
 
   return runParallelPageBatch(
     files,
     pagesToProcess,
     {
       cpuPower,
-      useNativeScale: qualityMode === 'original',
-      fixedScale: 1.5,
-      jpegQuality: qualityMode === 'compact' ? 0.85 : HIGH_QUALITY_JPEG,
+      ...qualityParams,
       task: { kind: 'deskew', options },
     },
     onProgress

@@ -13,7 +13,7 @@ interface WhitenModalProps {
 export function WhitenModal({ isOpen, onConfirm, onCancel, selectedPagesCount }: WhitenModalProps) {
   const [level, setLevel] = useState<number>(2); // Default to Recommended Level 2
   const [keepColor, setKeepColor] = useState<boolean>(true); // Default to keeping colors
-  const [cpuPower, setCpuPower] = useState<CpuPowerMode>('fast');
+  const [cpuPower, setCpuPower] = useState<CpuPowerMode>('max');
 
   if (!isOpen) return null;
 
@@ -177,7 +177,9 @@ export function WhitenModal({ isOpen, onConfirm, onCancel, selectedPagesCount }:
                   )}
                 >
                   <span>{m.label}</span>
-                  <span className="text-[10px] opacity-75 font-mono">{m.cores} core</span>
+                  <span className="text-[10px] opacity-75 font-mono">
+                    {m.id === 'max' ? `${m.cores} (tutti)` : `${m.cores} core`}
+                  </span>
                 </button>
               ))}
             </div>

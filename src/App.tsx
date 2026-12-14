@@ -21,7 +21,7 @@ import { pdfjs } from 'react-pdf';
 import { v4 as uuidv4 } from 'uuid';
 import { Plus, FileUp, Download, FilePlus, Trash, Columns, Book, LayoutGrid, BookOpen, SunMedium, CheckSquare, Square, Copy, Trash2, Sparkles, BookOpenCheck, Maximize2, Undo2, Ruler, Files, LockOpen, Lock } from 'lucide-react';
 
-import { loadPDF, loadPDFFromBytes, generateMergedPDF, splitPDFPages, reorderPagesForBooklet, lightenPages, compressPDF, processPages, createTwoUpPDF, convertGraphicDesignToBooklet, whitenPaperPages, removeBindingShadowPages, deskewPages, type ShadowRemovalOptions, type DeskewOptions, type CpuPowerMode, type PageItem, type PDFFile } from '@/lib/pdf-utils';
+import { loadPDF, loadPDFFromBytes, generateMergedPDF, splitPDFPages, reorderPagesForBooklet, lightenPages, compressPDF, processPages, createTwoUpPDF, convertGraphicDesignToBooklet, whitenPaperPages, removeBindingShadowPages, deskewPages, clearThumbnailCache, type ShadowRemovalOptions, type DeskewOptions, type CpuPowerMode, type PageItem, type PDFFile } from '@/lib/pdf-utils';
 import { SortablePage } from '@/components/SortablePage';
 import { PageThumbnail } from '@/components/PageThumbnail';
 import { ProcessingPopup } from '@/components/ProcessingPopup';
@@ -549,6 +549,7 @@ export default function PDFEditor() {
     if (pages.length === 0) return;
     if (confirm('Sei sicuro di voler svuotare tutte le pagine?')) {
       saveUndoSnapshot();
+      clearThumbnailCache();
       setFiles([]);
       setPages([]);
       setSelectedPages(new Set());
@@ -768,7 +769,7 @@ export default function PDFEditor() {
     }
   };
 
-  const handleWhitenPaper = async (level: number, keepColor: boolean, cpuPower: CpuPowerMode = 'fast') => {
+  const handleWhitenPaper = async (level: number, keepColor: boolean, cpuPower: CpuPowerMode = 'max') => {
     setIsWhitenModalOpen(false);
 
     if (pages.length === 0) return;

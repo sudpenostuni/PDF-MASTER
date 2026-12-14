@@ -1,7 +1,7 @@
-import React, { forwardRef } from 'react';
-import { Document, Page } from 'react-pdf';
+import React, { forwardRef, memo, useEffect, useRef, useState } from 'react';
 import { RotateCw, Trash2, GripVertical, Copy, FilePlus, FileInput, Check, Maximize2 } from 'lucide-react';
 import { PageItem, PDFFile } from '@/lib/pdf-utils';
+import { getCachedThumbnail, requestPageThumbnail } from '@/lib/thumbnail-cache';
 import { cn } from '@/lib/utils';
 
 interface PageThumbnailProps extends React.HTMLAttributes<HTMLDivElement> {
@@ -20,8 +20,89 @@ interface PageThumbnailProps extends React.HTMLAttributes<HTMLDivElement> {
   dragHandleProps?: any;
 }
 
-export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
+const PageThumbnailInner = forwardRef<HTMLDivElement, PageThumbnailProps>(
   ({ page, file, isDragging, isSelected, onToggleSelection, onRotate, onRemove, onDuplicate, onInsertBlankPage, onInsertFile, onViewFullscreen, isDoubleView, dragHandleProps, className, style, ...props }, ref) => {
+    // Deliberately lightweight low-res thumbnails (1x DPR, JPEG 0.62) to preserve CPU & RAM for batch work
+    const targetWidth = isDoubleView ? 240 : 140;
+    const fileId = file?.id;
+    const pageIndex = page.pageIndex;
+
+    const previewRef = useRef<HTMLDivElement | null>(null);
+    const [thumbUrl, setThumbUrl] = useState<string | null>(() =>
+      fileId && !page.isBlank ? getCachedThumbnail(fileId, pageIndex, targetWidth) : null
+    );
+    const [isVisible, setIsVisible] = useState<boolean>(() => Boolean(thumbUrl));
+    const [hasError, setHasError] = useState(false);
+
+    // Sync immediately from cache if file/page/view mode changes
+    useEffect(() => {
+      if (!fileId || page.isBlank) {
+        setThumbUrl(null);
+        setHasError(false);
+        return;
+      }
+      const cached = getCachedThumbnail(fileId, pageIndex, targetWidth);
+      if (cached) {
+        setThumbUrl(cached);
+        setHasError(false);
+        setIsVisible(true);
+      } else {
+        setThumbUrl(null);
+        setHasError(false);
+      }
+    }, [fileId, pageIndex, targetWidth, page.isBlank]);
+
+    // Lazy-load only thumbnails near the viewport
+    useEffect(() => {
+      if (page.isBlank || !fileId || thumbUrl) return;
+      const el = previewRef.current;
+      if (!el) return;
+
+      if (typeof IntersectionObserver === 'undefined') {
+        setIsVisible(true);
+        return;
+      }
+
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            setIsVisible(true);
+            observer.disconnect();
+          }
+        },
+        { rootMargin: '250px' }
+      );
+
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, [page.isBlank, fileId, thumbUrl]);
+
+    // Render low-res thumbnail via shared PDFDocumentProxy cache when visible
+    useEffect(() => {
+      if (page.isBlank || !file || !isVisible || thumbUrl) return;
+
+      const controller = new AbortController();
+      let active = true;
+
+      requestPageThumbnail(file, pageIndex, targetWidth, controller.signal)
+        .then((url) => {
+          if (active) {
+            setThumbUrl(url);
+            setHasError(false);
+          }
+        })
+        .catch((err) => {
+          if (!active) return;
+          if (err && (err as DOMException).name === 'AbortError') return;
+          setHasError(true);
+        });
+
+      return () => {
+        active = false;
+        controller.abort();
+      };
+    }, [page.isBlank, file, pageIndex, targetWidth, isVisible, thumbUrl]);
+
     return (
       <div
         ref={ref}
@@ -110,6 +191,7 @@ export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
 
         {/* Preview */}
         <div
+          ref={previewRef}
           onDoubleClick={() => onViewFullscreen?.(page.id)}
           className={cn(
             "aspect-[1/1.414] bg-slate-100 flex items-center justify-center overflow-hidden relative",
@@ -121,18 +203,22 @@ export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
             <div className="text-slate-400 text-sm font-medium">Pagina vuota</div>
           ) : file ? (
             <div 
-              className="w-full h-full flex items-center justify-center origin-center transition-transform"
+              className="w-full h-full flex items-center justify-center origin-center transition-transform p-1"
               style={{ transform: `rotate(${page.rotation}deg)` }}
             >
-              <Document file={file.url} className="flex justify-center" loading={<div className="animate-pulse bg-slate-200 w-full h-full" />}>
-                <Page 
-                  pageIndex={page.pageIndex} 
-                  width={isDoubleView ? 400 : 200} 
-                  renderTextLayer={false} 
-                  renderAnnotationLayer={false}
-                  className="pdf-page-thumbnail shadow-sm"
+              {thumbUrl ? (
+                <img
+                  src={thumbUrl}
+                  alt={`Pagina ${page.pageIndex + 1}`}
+                  decoding="async"
+                  draggable={false}
+                  className="pdf-page-thumbnail max-w-full max-h-full object-contain shadow-sm bg-white select-none"
                 />
-              </Document>
+              ) : hasError ? (
+                <div className="text-slate-400 text-xs text-center px-2">Anteprima non disponibile</div>
+              ) : (
+                <div className="animate-pulse bg-slate-200 w-full h-full rounded" />
+              )}
             </div>
           ) : (
             <div className="text-red-400 text-xs">File non trovato</div>
@@ -192,4 +278,6 @@ export const PageThumbnail = forwardRef<HTMLDivElement, PageThumbnailProps>(
   }
 );
 
-PageThumbnail.displayName = 'PageThumbnail';
+PageThumbnailInner.displayName = 'PageThumbnail';
+
+export const PageThumbnail = memo(PageThumbnailInner);

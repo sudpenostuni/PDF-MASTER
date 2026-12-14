@@ -13,21 +13,30 @@ import type {
 
 export function getHardwareCores(): number {
   if (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) {
-    return navigator.hardwareConcurrency;
+    return Math.max(1, navigator.hardwareConcurrency);
   }
   return 4;
 }
 
-export function getWorkerCountForMode(mode: CpuPowerMode = 'fast'): number {
+export function getDeviceMemoryGB(): number | null {
+  if (typeof navigator !== 'undefined' && 'deviceMemory' in navigator) {
+    const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    if (typeof mem === 'number' && mem > 0) return mem;
+  }
+  return null;
+}
+
+export function getWorkerCountForMode(mode: CpuPowerMode = 'max'): number {
   const cores = getHardwareCores();
   if (mode === 'balanced') {
-    return Math.max(1, Math.min(2, Math.floor(cores / 2)));
+    return Math.max(1, Math.floor(cores / 2));
   }
-  if (mode === 'max') {
-    return Math.max(2, Math.min(8, cores));
+  if (mode === 'fast') {
+    // All logical cores minus 1 reserved for browser UI responsiveness
+    return Math.max(2, Math.min(31, cores > 2 ? cores - 1 : cores));
   }
-  // 'fast' default: use most cores while keeping 1 free for UI & PDF.js
-  return Math.max(2, Math.min(4, Math.max(2, cores - 1)));
+  // 'max': harness ALL available logical CPU cores on the PC (capped safely at 32)
+  return Math.max(2, Math.min(32, cores));
 }
 
 interface PendingJob {
@@ -75,7 +84,7 @@ export class ImageWorkerPool {
   private nextJobId = 1;
   private useFallback = false;
 
-  constructor(mode: CpuPowerMode = 'fast', maxJobs = 999) {
+  constructor(mode: CpuPowerMode = 'max', maxJobs = 999) {
     const targetCount = Math.max(1, Math.min(getWorkerCountForMode(mode), maxJobs));
     this.workerCount = targetCount;
 

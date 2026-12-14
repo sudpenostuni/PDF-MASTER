@@ -1,6 +1,9 @@
 export type ShadowDetailMode = 'fine' | 'standard' | 'wide';
-export type ShadowOutputQuality = 'original' | 'compact';
+export type ShadowOutputQuality = 'original' | 'compact' | 'fast_draft';
 export type CpuPowerMode = 'balanced' | 'fast' | 'max';
+
+const IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 
 export interface ShadowRemovalOptions {
   /** 0-100: aggressiveness of shadow flattening (default 85) */
@@ -290,8 +293,12 @@ export function applyBindingShadowRemovalRaw(
   const bufB = new Float32Array(bw * bh);
 
   if (!keepColor) {
-    // FAST 1-CHANNEL LUMINANCE PATH (~3x faster for B&W/grayscale archival scans)
+    // FAST 1-CHANNEL LUMINANCE PATH (~4x faster for B&W/grayscale archival scans)
     const coarseL = new Float32Array(bw * bh);
+    const strideY = height / bh >= 5 ? 2 : 1;
+    const strideX = width / bw >= 5 ? 2 : 1;
+    const strideXBytes = strideX * 4;
+
     for (let by = 0; by < bh; by++) {
       const yStart = Math.floor((by * height) / bh);
       const yEnd = Math.min(height, Math.max(yStart + 1, Math.floor(((by + 1) * height) / bh)));
@@ -301,10 +308,10 @@ export function applyBindingShadowRemovalRaw(
         let l1 = 0;
         let l2 = 0;
         let pixelCount = 0;
-        for (let y = yStart; y < yEnd; y++) {
+        for (let y = yStart; y < yEnd; y += strideY) {
           let idx = (y * width + xStart) * 4;
-          for (let x = xStart; x < xEnd; x++, idx += 4) {
-            const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          for (let x = xStart; x < xEnd; x += strideX, idx += strideXBytes) {
+            const lum = (77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8;
             if (lum >= l1) {
               l2 = l1;
               l1 = lum;
@@ -319,6 +326,10 @@ export function applyBindingShadowRemovalRaw(
     }
 
     const bgLField = estimateLocalBackgroundChannel(coarseL, bw, bh, rx, ry, bufA, bufB);
+    const out32 =
+      IS_LITTLE_ENDIAN && (data.byteOffset & 3) === 0
+        ? new Uint32Array(data.buffer, data.byteOffset, width * height)
+        : null;
 
     for (let y = 0; y < height; y++) {
       const gy = y * scaleY;
@@ -329,8 +340,9 @@ export function applyBindingShadowRemovalRaw(
       const row0 = y0 * bw;
       const row1 = y1 * bw;
 
-      let idx = y * width * 4;
-      for (let x = 0; x < width; x++, idx += 4) {
+      let pIdx = y * width;
+      let idx = pIdx * 4;
+      for (let x = 0; x < width; x++, pIdx++, idx += 4) {
         const x0 = x0Arr[x];
         const x1 = x1Arr[x];
         const fx = fxArr[x];
@@ -341,7 +353,7 @@ export function applyBindingShadowRemovalRaw(
         let bgL = top * fy1 + bot * fy;
         if (bgL < minBg) bgL = minBg;
 
-        const origL = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        const origL = (77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) * 0.00390625;
         let nl = (origL * 255) / bgL;
         if (nl > 255) nl = 255;
         if (useBlend) {
@@ -356,9 +368,13 @@ export function applyBindingShadowRemovalRaw(
           }
         }
 
-        data[idx] = out;
-        data[idx + 1] = out;
-        data[idx + 2] = out;
+        if (out32 !== null) {
+          out32[pIdx] = 0xff000000 | (out << 16) | (out << 8) | out;
+        } else {
+          data[idx] = out;
+          data[idx + 1] = out;
+          data[idx + 2] = out;
+        }
       }
     }
     return;
@@ -368,6 +384,9 @@ export function applyBindingShadowRemovalRaw(
   const coarseR = new Float32Array(bw * bh);
   const coarseG = new Float32Array(bw * bh);
   const coarseB = new Float32Array(bw * bh);
+  const strideY = height / bh >= 5 ? 2 : 1;
+  const strideX = width / bw >= 5 ? 2 : 1;
+  const strideXBytes = strideX * 4;
 
   for (let by = 0; by < bh; by++) {
     const yStart = Math.floor((by * height) / bh);
@@ -381,9 +400,9 @@ export function applyBindingShadowRemovalRaw(
       let b1 = 0, b2 = 0;
       let pixelCount = 0;
 
-      for (let y = yStart; y < yEnd; y++) {
+      for (let y = yStart; y < yEnd; y += strideY) {
         let idx = (y * width + xStart) * 4;
-        for (let x = xStart; x < xEnd; x++, idx += 4) {
+        for (let x = xStart; x < xEnd; x += strideX, idx += strideXBytes) {
           const r = data[idx];
           const g = data[idx + 1];
           const b = data[idx + 2];
@@ -494,34 +513,52 @@ export function applyWhitenPaperRaw(
   const blackPoint = level === 1 ? 50 : level === 2 ? 40 : level === 3 ? 30 : 20;
   const invRange = 255 / (whitePoint - blackPoint);
 
-  for (let j = 0; j < data.length; j += 4) {
-    let r = data[j];
-    let g = data[j + 1];
-    let b = data[j + 2];
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    if (v >= whitePoint) lut[v] = 255;
+    else if (v <= blackPoint) lut[v] = 0;
+    else lut[v] = ((v - blackPoint) * invRange + 0.5) | 0;
+  }
 
-    const avg = (r + g + b) * 0.3333333;
-    if (avg > 110) {
-      if (r > g - 20 && r > b + 15) {
+  if (keepColor) {
+    for (let j = 0; j < data.length; j += 4) {
+      const r = data[j];
+      const g = data[j + 1];
+      let b = data[j + 2];
+
+      if (r + g + b > 330 && r > g - 20 && r > b + 15) {
         const targetB = r < g ? r : g;
-        b = b + (targetB - b) * 0.95;
+        b = (b + (targetB - b) * 0.95 + 0.5) | 0;
       }
+
+      data[j] = lut[r];
+      data[j + 1] = lut[g];
+      data[j + 2] = lut[b];
     }
+  } else {
+    const out32 =
+      IS_LITTLE_ENDIAN && (data.byteOffset & 3) === 0
+        ? new Uint32Array(data.buffer, data.byteOffset, data.length >>> 2)
+        : null;
+    for (let j = 0, p = 0; j < data.length; j += 4, p++) {
+      const r = data[j];
+      const g = data[j + 1];
+      let b = data[j + 2];
 
-    if (keepColor) {
-      r = r >= whitePoint ? 255 : r <= blackPoint ? 0 : (r - blackPoint) * invRange;
-      g = g >= whitePoint ? 255 : g <= blackPoint ? 0 : (g - blackPoint) * invRange;
-      b = b >= whitePoint ? 255 : b <= blackPoint ? 0 : (b - blackPoint) * invRange;
+      if (r + g + b > 330 && r > g - 20 && r > b + 15) {
+        const targetB = r < g ? r : g;
+        b = (b + (targetB - b) * 0.95 + 0.5) | 0;
+      }
 
-      data[j] = (r + 0.5) | 0;
-      data[j + 1] = (g + 0.5) | 0;
-      data[j + 2] = (b + 0.5) | 0;
-    } else {
-      let gray = 0.299 * r + 0.587 * g + 0.114 * b;
-      gray = gray >= whitePoint ? 255 : gray <= blackPoint ? 0 : (gray - blackPoint) * invRange;
-      const finalGray = (gray + 0.5) | 0;
-      data[j] = finalGray;
-      data[j + 1] = finalGray;
-      data[j + 2] = finalGray;
+      const gray = (77 * r + 150 * g + 29 * b) >> 8;
+      const out = lut[gray];
+      if (out32 !== null) {
+        out32[p] = 0xff000000 | (out << 16) | (out << 8) | out;
+      } else {
+        data[j] = out;
+        data[j + 1] = out;
+        data[j + 2] = out;
+      }
     }
   }
 }
@@ -531,9 +568,23 @@ export function applyGrayscaleOrBwRaw(
   mode: 'grayscale' | 'bw'
 ): void {
   const isBw = mode === 'bw';
+  const out32 =
+    IS_LITTLE_ENDIAN && (data.byteOffset & 3) === 0
+      ? new Uint32Array(data.buffer, data.byteOffset, data.length >>> 2)
+      : null;
+
+  if (out32 !== null) {
+    for (let j = 0, p = 0; j < data.length; j += 4, p++) {
+      const gray = (77 * data[j] + 150 * data[j + 1] + 29 * data[j + 2]) >> 8;
+      const out = isBw ? (gray > 150 ? 255 : 0) : gray;
+      out32[p] = 0xff000000 | (out << 16) | (out << 8) | out;
+    }
+    return;
+  }
+
   for (let j = 0; j < data.length; j += 4) {
-    const gray = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2];
-    const out = isBw ? (gray > 150 ? 255 : 0) : (gray + 0.5) | 0;
+    const gray = (77 * data[j] + 150 * data[j + 1] + 29 * data[j + 2]) >> 8;
+    const out = isBw ? (gray > 150 ? 255 : 0) : gray;
     data[j] = out;
     data[j + 1] = out;
     data[j + 2] = out;
@@ -558,7 +609,7 @@ export interface DeskewOptions {
   manualOffset: number;
   /** Optional auto-crop of rotated corner margins (default false: white-fill corners without cropping content) */
   autoCrop: boolean;
-  /** Output resolution mode: 'original' (1:1 native scan) or 'compact' (1.5x) */
+  /** Output resolution mode: 'original' (1:1 native scan), 'compact' (1.5x), or 'fast_draft' (1.15x) */
   qualityMode?: ShadowOutputQuality;
   /** CPU parallelism level for batch worker pool */
   cpuPower?: CpuPowerMode;
@@ -573,7 +624,7 @@ export const DEFAULT_DESKEW_OPTIONS: DeskewOptions = {
   manualOffset: 0,
   autoCrop: false,
   qualityMode: 'original',
-  cpuPower: 'fast',
+  cpuPower: 'max',
 };
 
 export interface DeskewDetectionResult {
