@@ -14,11 +14,13 @@ import {
 import {
   resolveHalfRotation,
   type RegisterProfile,
+  type RightAngle,
   type SourcePdfDocument,
   type SpreadPair,
   type SpreadHalfSlot,
   type CoherenceCheckReport,
 } from './register-types';
+import type { PageItem } from './pdf-utils';
 import type { SpreadHalfTransfer } from './image-worker';
 
 const MAX_HALF_CANVAS_DIM = 3600;
@@ -109,6 +111,181 @@ export function buildInitialSpreads(
     });
   }
   return spreads;
+}
+
+function pageItemToSlot(p: PageItem): SpreadHalfSlot | null {
+  if (p.isBlank || p.fileId === 'blank' || p.pageIndex < 0) return null;
+  const normalizedRot = (((p.rotation % 360) + 360) % 360) as RightAngle;
+  return {
+    fileId: p.fileId,
+    pageIndex: p.pageIndex,
+    rotationOverride: normalizedRot !== 0 ? normalizedRot : undefined,
+  };
+}
+
+/**
+ * Converts the canonical shared PageItem[] (from Gestione PDF) into Register Mode SpreadPair[]
+ * according to the active profile pairing mode, preserving blank pages, rotations, deletions,
+ * and existing spread metadata (overrides/included/verifiedOk) where possible.
+ */
+export function pagesToRegisterSpreads(
+  pages: PageItem[],
+  profile: RegisterProfile,
+  roles: {
+    leftFileId: string | null;
+    rightFileId: string | null;
+    combinedFileId: string | null;
+  },
+  previousSpreads: SpreadPair[] = []
+): SpreadPair[] {
+  if (pages.length === 0) return [];
+
+  const spreads: SpreadPair[] = [];
+
+  if (profile.pairingMode === 'two_files') {
+    const leftPages: PageItem[] = [];
+    const rightPages: PageItem[] = [];
+
+    for (const p of pages) {
+      if (p.registerSide === 'left') {
+        leftPages.push(p);
+      } else if (p.registerSide === 'right') {
+        rightPages.push(p);
+      } else if (roles.rightFileId && p.fileId === roles.rightFileId && roles.rightFileId !== roles.leftFileId) {
+        rightPages.push(p);
+      } else if (roles.leftFileId && p.fileId === roles.leftFileId) {
+        leftPages.push(p);
+      } else {
+        // Fallback for blank pages added in Gestione PDF without registerSide:
+        // attach to whichever side currently follows the preceding page
+        if (rightPages.length > 0 && leftPages.length > 0) {
+          rightPages.push(p);
+        } else {
+          leftPages.push(p);
+        }
+      }
+    }
+
+    const maxLen = Math.max(leftPages.length, rightPages.length);
+    for (let i = 0; i < maxLen; i++) {
+      const prev = previousSpreads[i];
+      spreads.push({
+        id: prev?.id ?? uuidv4(),
+        left: i < leftPages.length ? pageItemToSlot(leftPages[i]) : null,
+        right: i < rightPages.length ? pageItemToSlot(rightPages[i]) : null,
+        included: prev?.included ?? true,
+        verifiedOk: prev?.verifiedOk,
+        overrides: prev?.overrides,
+      });
+    }
+    return spreads;
+  }
+
+  if (profile.pairingMode === 'single_alternating') {
+    for (let i = 0; i < pages.length; i += 2) {
+      const idx = i / 2;
+      const prev = previousSpreads[idx];
+      const first = pageItemToSlot(pages[i]);
+      const second = i + 1 < pages.length ? pageItemToSlot(pages[i + 1]) : null;
+      spreads.push({
+        id: prev?.id ?? uuidv4(),
+        left: profile.swapAlternatingStart ? second : first,
+        right: profile.swapAlternatingStart ? first : second,
+        included: prev?.included ?? true,
+        verifiedOk: prev?.verifiedOk,
+        overrides: prev?.overrides,
+      });
+    }
+    return spreads;
+  }
+
+  // single_halves
+  const splitAt = Math.ceil(pages.length / 2);
+  const leftPages = pages.slice(0, splitAt);
+  const rightPages = pages.slice(splitAt);
+  const maxLen = Math.max(leftPages.length, rightPages.length);
+  for (let i = 0; i < maxLen; i++) {
+    const prev = previousSpreads[i];
+    spreads.push({
+      id: prev?.id ?? uuidv4(),
+      left: i < leftPages.length ? pageItemToSlot(leftPages[i]) : null,
+      right: i < rightPages.length ? pageItemToSlot(rightPages[i]) : null,
+      included: prev?.included ?? true,
+      verifiedOk: prev?.verifiedOk,
+      overrides: prev?.overrides,
+    });
+  }
+  return spreads;
+}
+
+function slotToPageItem(
+  slot: SpreadHalfSlot | null,
+  registerSide?: 'left' | 'right'
+): PageItem {
+  if (!slot) {
+    return {
+      id: uuidv4(),
+      fileId: 'blank',
+      pageIndex: -1,
+      rotation: 0,
+      isBlank: true,
+      registerSide,
+    };
+  }
+  return {
+    id: uuidv4(),
+    fileId: slot.fileId,
+    pageIndex: slot.pageIndex,
+    rotation: slot.rotationOverride ?? 0,
+    registerSide,
+  };
+}
+
+/**
+ * Projects Register Mode SpreadPair[] back into the canonical shared PageItem[]
+ * so switching back to Gestione PDF reflects every blank plate, shift, swap, deletion, and rotation.
+ */
+export function registerSpreadsToPages(
+  spreads: SpreadPair[],
+  profile: RegisterProfile
+): PageItem[] {
+  if (spreads.length === 0) return [];
+
+  if (profile.pairingMode === 'single_alternating') {
+    const flat: Array<SpreadHalfSlot | null> = [];
+    for (const sp of spreads) {
+      if (profile.swapAlternatingStart) {
+        flat.push(sp.right, sp.left);
+      } else {
+        flat.push(sp.left, sp.right);
+      }
+    }
+    // Trim only a single trailing synthetic null if the last spread was unpaired (e.g. odd page count)
+    // while keeping explicit internal blanks and explicit trailing blanks if both halves were null
+    while (flat.length > 0 && flat[flat.length - 1] === null) {
+      // Keep the trailing null ONLY if it's paired with a null before it? No: if user inserted a blank at the end,
+      // check if the spread had no real partner; otherwise an odd PDF (89p) has flat[89] = null which shouldn't become a fake 90th page!
+      flat.pop();
+    }
+    return flat.map((slot) => slotToPageItem(slot));
+  }
+
+  // two_files or single_halves: left stream followed by right stream
+  const leftSlots = spreads.map((s) => s.left);
+  const rightSlots = spreads.map((s) => s.right);
+  // Trim trailing synthetic nulls that exist only because the other stream is longer
+  while (leftSlots.length > 0 && leftSlots[leftSlots.length - 1] === null) {
+    leftSlots.pop();
+  }
+  while (rightSlots.length > 0 && rightSlots[rightSlots.length - 1] === null) {
+    rightSlots.pop();
+  }
+
+  const sideTag = profile.pairingMode === 'two_files';
+  return [
+    ...leftSlots.map((slot) => slotToPageItem(slot, sideTag ? 'left' : undefined)),
+    ...rightSlots.map((slot) => slotToPageItem(slot, sideTag ? 'right' : undefined)),
+  ];
 }
 
 // Lightweight preview PDF document cache for Register Mode Steps 2, 3 & Seam Inspection

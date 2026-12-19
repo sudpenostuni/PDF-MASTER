@@ -1,6 +1,7 @@
 import {
   applyBindingShadowRemovalRaw,
-  applyAutoDeskewRaw,
+  detectDeskewAnglesRaw,
+  applyDeskewWithAnglesRaw,
   DEFAULT_DESKEW_OPTIONS,
 } from './image-processors';
 import type {
@@ -51,6 +52,10 @@ export interface StitchSpreadResult {
   lineContinuityScore: number;
   leftDetectedBorders: CropInsets;
   rightDetectedBorders: CropInsets;
+  leftSkewAngle: number;
+  rightSkewAngle: number;
+  leftSkewConfidence: number;
+  rightSkewConfidence: number;
 }
 
 export interface HalfCoherenceFeatures {
@@ -566,12 +571,87 @@ function resizeRgbaBilinear(
 }
 
 /**
+ * Light post-deskew pass: whitens any tiny dark scanner triangle/sliver left along
+ * the outer 3.5% perimeter after a tilted scan is rotated upright, without altering dimensions.
+ */
+function whitenResidualEdgeSlivers(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  blackThreshold: number
+): void {
+  if (width < 40 || height < 40) return;
+  const sens = Math.max(0, Math.min(100, blackThreshold)) / 100;
+  const darkCutoff = Math.round(45 + sens * 110);
+  const maxBandX = Math.max(4, Math.min(36, Math.floor(width * 0.035)));
+  const maxBandY = Math.max(4, Math.min(36, Math.floor(height * 0.035)));
+
+  // Left and right outer strips: scan inward per row and whiten continuous dark pixels touching edge
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    for (let x = 0; x < maxBandX; x++) {
+      const i = (rowOff + x) * 4;
+      const lum = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
+      if (lum <= darkCutoff) {
+        rgba[i] = 255;
+        rgba[i + 1] = 255;
+        rgba[i + 2] = 255;
+        rgba[i + 3] = 255;
+      } else if (lum >= 185) {
+        break;
+      }
+    }
+    for (let x = width - 1; x >= width - maxBandX; x--) {
+      const i = (rowOff + x) * 4;
+      const lum = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
+      if (lum <= darkCutoff) {
+        rgba[i] = 255;
+        rgba[i + 1] = 255;
+        rgba[i + 2] = 255;
+        rgba[i + 3] = 255;
+      } else if (lum >= 185) {
+        break;
+      }
+    }
+  }
+
+  // Top and bottom outer strips: scan inward per column
+  for (let x = 0; x < width; x++) {
+    for (let y = 0; y < maxBandY; y++) {
+      const i = (y * width + x) * 4;
+      const lum = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
+      if (lum <= darkCutoff) {
+        rgba[i] = 255;
+        rgba[i + 1] = 255;
+        rgba[i + 2] = 255;
+        rgba[i + 3] = 255;
+      } else if (lum >= 185) {
+        break;
+      }
+    }
+    for (let y = height - 1; y >= height - maxBandY; y--) {
+      const i = (y * width + x) * 4;
+      const lum = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >> 8;
+      if (lum <= darkCutoff) {
+        rgba[i] = 255;
+        rgba[i + 1] = 255;
+        rgba[i + 2] = 255;
+        rgba[i + 3] = 255;
+      } else if (lum >= 185) {
+        break;
+      }
+    }
+  }
+}
+
+/**
  * Full deterministic spread reconstruction pipeline (worker-safe):
  * 1. Exact rotation (90°/180°/270°)
- * 2. Optional geometric auto-deskew per half
- * 3. Auto black-border detection (crop/whiten) + manual outer/inner trims
- * 4. Automatic horizontal row-line alignment (ΔY) + vertical scale match + seam feathering
- * 5. Optional adaptive binding shadow removal & paper normalization
+ * 2. Auto black-border detection (crop/whiten) + manual outer/inner trims (removes dark overscan BEFORE deskew)
+ * 3. Geometric Auto-Deskew per half (Sobel + Radon table/border/text line detection + white-filled rotated margins)
+ * 4. Post-deskew residual dark edge sliver whitening
+ * 5. Height match + automatic horizontal row-line alignment (ΔY) + symmetric centered framing + seam feathering
+ * 6. Optional adaptive binding shadow removal & paper normalization
  */
 export function composeRegisterSpreadRaw(params: {
   left: StitchHalfInput | null;
@@ -582,27 +662,69 @@ export function composeRegisterSpreadRaw(params: {
 }): StitchSpreadResult {
   const { left, right, profile, overrides, applyShadow } = params;
 
+  const effectiveDeskewOpts = {
+    ...DEFAULT_DESKEW_OPTIONS,
+    ...(profile.deskewOptions ?? {}),
+    pageMode: 'full' as const,
+  };
+
   const prepareHalf = (
     input: StitchHalfInput,
     side: 'left' | 'right'
-  ): { image: RgbaImage; detectedBorders: CropInsets } => {
-    let img = rotateRgbaBuffer(input.rgba, input.width, input.height, input.rotation);
+  ): {
+    image: RgbaImage;
+    detectedBorders: CropInsets;
+    skewAngle: number;
+    skewConfidence: number;
+  } => {
+    const rotated = rotateRgbaBuffer(input.rgba, input.width, input.height, input.rotation);
+    const trimOverride = side === 'left' ? overrides?.leftTrim : overrides?.rightTrim;
 
+    // 1. Remove gross black overscan borders first so dark scanner lids never bias geometric skew lines
+    const cleaned = cleanAndTrimHalf(rotated, side, profile, trimOverride);
+    let img = cleaned.image;
+    let skewAngle = 0;
+    let skewConfidence = 0;
+
+    // 2. Geometric Auto-Deskew using the full Sobel/Radon engine (fills rotated margins with pure white)
     if (profile.autoDeskewHalves) {
-      // Make writable copy if rotation was 0° so input buffer isn't unexpectedly mutated during preview
       const deskewCopy =
         img.data === input.rgba ? new Uint8ClampedArray(img.data) : img.data;
-      applyAutoDeskewRaw(deskewCopy, img.width, img.height, {
-        ...DEFAULT_DESKEW_OPTIONS,
-        pageMode: 'full',
-        maxAngle: 5,
-        autoCrop: false,
-      });
+      const detection = detectDeskewAnglesRaw(
+        deskewCopy,
+        img.width,
+        img.height,
+        effectiveDeskewOpts
+      );
+      applyDeskewWithAnglesRaw(
+        deskewCopy,
+        img.width,
+        img.height,
+        detection,
+        effectiveDeskewOpts
+      );
+      skewAngle = detection.appliedAngle;
+      skewConfidence = detection.confidence;
+
+      // 3. Clean any thin residual dark triangles left at outer perimeter after rotating upright
+      if (profile.autoTrimBlackBorders && Math.abs(skewAngle) >= 0.15) {
+        whitenResidualEdgeSlivers(
+          deskewCopy,
+          img.width,
+          img.height,
+          profile.blackThreshold
+        );
+      }
+
       img = { data: deskewCopy, width: img.width, height: img.height };
     }
 
-    const trimOverride = side === 'left' ? overrides?.leftTrim : overrides?.rightTrim;
-    return cleanAndTrimHalf(img, side, profile, trimOverride);
+    return {
+      image: img,
+      detectedBorders: cleaned.detectedBorders,
+      skewAngle,
+      skewConfidence,
+    };
   };
 
   const zeroCrop: CropInsets = { top: 0, bottom: 0, left: 0, right: 0 };
@@ -620,60 +742,90 @@ export function composeRegisterSpreadRaw(params: {
       lineContinuityScore: 0,
       leftDetectedBorders: zeroCrop,
       rightDetectedBorders: zeroCrop,
+      leftSkewAngle: 0,
+      rightSkewAngle: 0,
+      leftSkewConfidence: 0,
+      rightSkewConfidence: 0,
     };
   }
 
   if (left && !right) {
     const prepL = prepareHalf(left, 'left');
-    const outData =
+    const halfData =
       prepL.image.data === left.rgba
         ? new Uint8ClampedArray(prepL.image.data)
         : prepL.image.data;
     if (applyShadow && profile.enableShadowRemoval && !overrides?.skipShadowRemoval) {
       applyBindingShadowRemovalRaw(
-        outData,
+        halfData,
         prepL.image.width,
         prepL.image.height,
         profile.shadowOptions
       );
     }
+    const outW = prepL.image.width * 2;
+    const outH = prepL.image.height;
+    const outData = new Uint8ClampedArray(outW * outH * 4).fill(255);
+    const rowBytes = prepL.image.width * 4;
+    for (let y = 0; y < outH; y++) {
+      outData.set(halfData.subarray(y * rowBytes, (y + 1) * rowBytes), y * outW * 4);
+    }
     return {
       rgba: outData,
-      width: prepL.image.width,
-      height: prepL.image.height,
+      width: outW,
+      height: outH,
       seamX: prepL.image.width,
       detectedDeltaYPct: 0,
       appliedDeltaYPct: 0,
       lineContinuityScore: 0,
       leftDetectedBorders: prepL.detectedBorders,
       rightDetectedBorders: zeroCrop,
+      leftSkewAngle: prepL.skewAngle,
+      rightSkewAngle: 0,
+      leftSkewConfidence: prepL.skewConfidence,
+      rightSkewConfidence: 0,
     };
   }
 
   if (!left && right) {
     const prepR = prepareHalf(right, 'right');
-    const outData =
+    const halfData =
       prepR.image.data === right.rgba
         ? new Uint8ClampedArray(prepR.image.data)
         : prepR.image.data;
     if (applyShadow && profile.enableShadowRemoval && !overrides?.skipShadowRemoval) {
       applyBindingShadowRemovalRaw(
-        outData,
+        halfData,
         prepR.image.width,
         prepR.image.height,
         profile.shadowOptions
       );
     }
+    const outW = prepR.image.width * 2;
+    const outH = prepR.image.height;
+    const outData = new Uint8ClampedArray(outW * outH * 4).fill(255);
+    const rowBytes = prepR.image.width * 4;
+    const rightByteOffset = prepR.image.width * 4;
+    for (let y = 0; y < outH; y++) {
+      outData.set(
+        halfData.subarray(y * rowBytes, (y + 1) * rowBytes),
+        y * outW * 4 + rightByteOffset
+      );
+    }
     return {
       rgba: outData,
-      width: prepR.image.width,
-      height: prepR.image.height,
-      seamX: 0,
+      width: outW,
+      height: outH,
+      seamX: prepR.image.width,
       detectedDeltaYPct: 0,
       appliedDeltaYPct: 0,
       lineContinuityScore: 0,
       leftDetectedBorders: zeroCrop,
       rightDetectedBorders: prepR.detectedBorders,
+      leftSkewAngle: 0,
+      rightSkewAngle: prepR.skewAngle,
+      leftSkewConfidence: 0,
+      rightSkewConfidence: prepR.skewConfidence,
     };
   }
 
@@ -699,7 +851,7 @@ export function composeRegisterSpreadRaw(params: {
     targetRightH
   );
 
-  // Automatic horizontal row-line correlation across the center seam
+  // Automatic horizontal row-line correlation across the center seam (on deskewed upright halves!)
   const alignment = detectRowAlignment(imgL, imgR);
   const manualOffsetPct =
     overrides?.verticalOffsetPct !== undefined
@@ -720,9 +872,10 @@ export function composeRegisterSpreadRaw(params: {
   const out = new Uint8ClampedArray(outW * outH * 4);
   out.fill(255); // Pure white archival paper background for any offset strip
 
-  // Vertical placement: center Left half, shift Right half by deltaYPx
-  const leftOffsetY = Math.round((outH - imgL.height) / 2);
-  const rightOffsetY = Math.round((outH - imgR.height) / 2) + deltaYPx;
+  // Symmetric vertical placement keeps table horizon centered consistently across all spreads
+  const halfShift = Math.round(deltaYPx / 2);
+  const leftOffsetY = Math.round((outH - imgL.height) / 2) - halfShift;
+  const rightOffsetY = Math.round((outH - imgR.height) / 2) + (deltaYPx - halfShift);
   const rightStartX = Math.max(0, imgL.width + seamGapPx);
 
   // Blit Left half
@@ -812,6 +965,10 @@ export function composeRegisterSpreadRaw(params: {
     lineContinuityScore: alignment.lineContinuityScore,
     leftDetectedBorders: prepL.detectedBorders,
     rightDetectedBorders: prepR.detectedBorders,
+    leftSkewAngle: prepL.skewAngle,
+    rightSkewAngle: prepR.skewAngle,
+    leftSkewConfidence: prepL.skewConfidence,
+    rightSkewConfidence: prepR.skewConfidence,
   };
 }
 

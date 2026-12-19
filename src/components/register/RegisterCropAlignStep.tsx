@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   ZoomIn,
   ZoomOut,
   Grid,
@@ -10,12 +12,19 @@ import {
   RotateCcw,
   Scissors,
   AlignHorizontalJustifyCenter,
+  Ruler,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { renderRegisterPreviewHalf } from '../../lib/register-batch';
 import {
   composeRegisterSpreadRaw,
   type RgbaImage,
 } from '../../lib/register-processors';
+import {
+  DEFAULT_DESKEW_OPTIONS,
+  type DeskewGeometryMode,
+  type DeskewOptions,
+} from '../../lib/image-processors';
 import {
   resolveHalfRotation,
   type RegisterProfile,
@@ -40,6 +49,20 @@ interface RegisterCropAlignStepProps {
   ) => void;
 }
 
+function formatSignedAngle(val: number): string {
+  const fixed = Math.abs(val) < 0.005 ? '0.00' : val.toFixed(2);
+  if (val > 0.005) return `+${fixed}°`;
+  return `${fixed}°`;
+}
+
+const GEOMETRY_MODES: { id: DeskewGeometryMode; label: string; desc: string }[] = [
+  { id: 'all', label: 'Tutti', desc: 'Tabelle + Testo' },
+  { id: 'lines', label: 'Tabelle', desc: 'Righe forti' },
+  { id: 'horizontal', label: 'Orizzontali', desc: 'Solo righe' },
+];
+
+const MAX_ANGLE_CHOICES = [5, 8, 12, 15];
+
 export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
   profile,
   sourceMap,
@@ -56,6 +79,7 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
   const [scope, setScope] = useState<'profile' | 'spread'>('profile');
   const [trimTab, setTrimTab] = useState<'left' | 'right'>('left');
   const [showGuides, setShowGuides] = useState(true);
+  const [showAdvancedTrims, setShowAdvancedTrims] = useState(false);
   const [zoom, setZoom] = useState(100);
   const [rawHalves, setRawHalves] = useState<{
     spreadId: string;
@@ -72,9 +96,28 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
     lineContinuityScore: number;
     leftBorderPx: string;
     rightBorderPx: string;
+    leftSkewAngle: number;
+    rightSkewAngle: number;
+    leftSkewConfidence: number;
+    rightSkewConfidence: number;
   } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const deskewOpts: DeskewOptions = {
+    ...DEFAULT_DESKEW_OPTIONS,
+    ...(profile.deskewOptions ?? {}),
+  };
+
+  const updateDeskew = (patch: Partial<DeskewOptions>) => {
+    onUpdateProfile({
+      deskewOptions: {
+        ...deskewOpts,
+        ...patch,
+        pageMode: 'full',
+      },
+    });
+  };
 
   // Load raw preview bitmaps whenever selected spread changes
   useEffect(() => {
@@ -188,6 +231,10 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
         lineContinuityScore: result.lineContinuityScore,
         leftBorderPx: `T${lb.top} B${lb.bottom} L${lb.left} R${lb.right}`,
         rightBorderPx: `T${rb.top} B${rb.bottom} L${rb.left} R${rb.right}`,
+        leftSkewAngle: result.leftSkewAngle,
+        rightSkewAngle: result.rightSkewAngle,
+        leftSkewConfidence: result.leftSkewConfidence,
+        rightSkewConfidence: result.rightSkewConfidence,
       });
     }, 35);
 
@@ -197,7 +244,7 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
   if (!currentSpread) {
     return (
       <div className="p-8 text-center text-sm text-slate-500">
-        Carica almeno un PDF nella Fase 1 per calibrare tagli, bordi neri e allineamento righe.
+        Carica almeno un PDF nella Fase 1 per calibrare Deskew Geometrico, bordi neri e allineamento righe.
       </div>
     );
   }
@@ -274,7 +321,7 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
 
   return (
     <div className="flex h-[calc(100vh-56px)] overflow-hidden">
-      {/* Main Canvas Stage */}
+      {/* Main Full-Width Canvas Stage */}
       <div className="flex-1 flex flex-col min-w-0 bg-slate-100">
         {/* Stage Sub-toolbar */}
         <div className="h-11 px-4 bg-white border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
@@ -315,17 +362,32 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
 
           <div className="flex items-center gap-3 text-xs">
             {stitchMeta && (
-              <div className="hidden xl:flex items-center gap-3 font-mono tabular-nums text-[11px] text-slate-600">
+              <div className="hidden lg:flex items-center gap-3 font-mono tabular-nums text-[11px] text-slate-600">
+                {profile.autoDeskewHalves && (
+                  <>
+                    <span>
+                      Deskew SX:{' '}
+                      <strong className="text-emerald-700">
+                        {formatSignedAngle(stitchMeta.leftSkewAngle)}
+                      </strong>
+                      {' · '}DX:{' '}
+                      <strong className="text-emerald-700">
+                        {formatSignedAngle(stitchMeta.rightSkewAngle)}
+                      </strong>
+                    </span>
+                    <span className="text-slate-300">|</span>
+                  </>
+                )}
                 <span>
-                  ΔY auto:{' '}
+                  ΔY:{' '}
                   <strong className="text-slate-900">
                     {stitchMeta.detectedDeltaYPct > 0 ? '+' : ''}
                     {stitchMeta.detectedDeltaYPct.toFixed(2)}%
                   </strong>
                 </span>
-                <span>·</span>
+                <span className="text-slate-300">|</span>
                 <span>
-                  Continuità righe:{' '}
+                  Righe:{' '}
                   <strong
                     className={
                       stitchMeta.lineContinuityScore >= 55
@@ -427,8 +489,8 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
         </div>
       </div>
 
-      {/* Right Calibration Panel */}
-      <aside className="w-[340px] shrink-0 bg-white border-l border-slate-200 overflow-y-auto p-4 space-y-5">
+      {/* Streamlined Right Calibration Panel */}
+      <aside className="w-[340px] shrink-0 bg-white border-l border-slate-200 overflow-y-auto p-4 space-y-4">
         {/* Scope Switcher */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
@@ -456,7 +518,7 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Tutto il profilo
+              Tutto il registro
             </button>
             <button
               type="button"
@@ -472,12 +534,145 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
           </div>
         </div>
 
-        {/* 1. Automatic Black Border Cleanup */}
+        {/* 1. Raddrizzamento Automatico (Deskew Geometrico) */}
+        <section className="pt-4 border-t border-slate-200 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="font-display text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <Ruler className="w-3.5 h-3.5 text-emerald-700" />
+                Raddrizzamento Automatico (Deskew Geometrico)
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                Rileva inclinazione da tabelle, bordi e testo su SX e DX e riempie in bianco i margini ruotati.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={profile.autoDeskewHalves}
+              onChange={(e) => onUpdateProfile({ autoDeskewHalves: e.target.checked })}
+              className="rounded border-slate-300 text-emerald-700 mt-0.5"
+            />
+          </div>
+
+          {profile.autoDeskewHalves && (
+            <div className="space-y-3">
+              {/* Live detected angles for SX & DX */}
+              {stitchMeta && (
+                <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums">
+                  <div className="px-2 py-1.5 rounded bg-emerald-50/70 border border-emerald-200 flex items-center justify-between">
+                    <span className="text-slate-600">SX</span>
+                    <strong className="text-emerald-800">
+                      {formatSignedAngle(stitchMeta.leftSkewAngle)}
+                    </strong>
+                  </div>
+                  <div className="px-2 py-1.5 rounded bg-emerald-50/70 border border-emerald-200 flex items-center justify-between">
+                    <span className="text-slate-600">DX</span>
+                    <strong className="text-emerald-800">
+                      {formatSignedAngle(stitchMeta.rightSkewAngle)}
+                    </strong>
+                  </div>
+                </div>
+              )}
+
+              {/* Geometry detection mode */}
+              <div className="space-y-1">
+                <span className="text-[11px] font-medium text-slate-600 block">
+                  Riferimento geometrico
+                </span>
+                <div className="grid grid-cols-3 gap-1 text-[11px]">
+                  {GEOMETRY_MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => updateDeskew({ geometryMode: m.id })}
+                      className={`py-1.5 px-1.5 rounded border text-center transition-colors ${
+                        deskewOpts.geometryMode === m.id
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800 font-semibold'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                      title={m.desc}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Max detection angle */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-600">Angolo massimo ricerca</span>
+                  <span className="font-mono font-semibold text-slate-800">
+                    ±{deskewOpts.maxAngle}°
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1 text-[11px]">
+                  {MAX_ANGLE_CHOICES.map((deg) => (
+                    <button
+                      key={deg}
+                      type="button"
+                      onClick={() => updateDeskew({ maxAngle: deg })}
+                      className={`py-1 rounded border font-mono font-semibold ${
+                        deskewOpts.maxAngle === deg
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      ±{deg}°
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Manual angle offset */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-600">Correzione fine angolo</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono tabular-nums font-semibold text-slate-900">
+                      {formatSignedAngle(deskewOpts.manualOffset)}
+                    </span>
+                    {Math.abs(deskewOpts.manualOffset) > 0.01 && (
+                      <button
+                        type="button"
+                        onClick={() => updateDeskew({ manualOffset: 0 })}
+                        className="text-[10px] text-blue-700 hover:underline"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={-3}
+                  max={3}
+                  step={0.05}
+                  value={deskewOpts.manualOffset}
+                  onChange={(e) => updateDeskew({ manualOffset: Number(e.target.value) })}
+                  className="w-full accent-emerald-700"
+                />
+              </div>
+
+              <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+                <span>Zoom anti-triangoli sui bordi ruotati</span>
+                <input
+                  type="checkbox"
+                  checked={deskewOpts.autoCrop}
+                  onChange={(e) => updateDeskew({ autoCrop: e.target.checked })}
+                  className="rounded border-slate-300 text-emerald-700"
+                />
+              </label>
+            </div>
+          )}
+        </section>
+
+        {/* 2. Eliminazione Aree Nere & Allineamento Reciproco SX ↔ DX */}
         <section className="pt-4 border-t border-slate-200 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="font-display text-xs font-bold text-slate-900 flex items-center gap-1.5">
               <Scissors className="w-3.5 h-3.5 text-blue-700" />
-              Eliminazione Parti Nere &amp; Copertina
+              Eliminazione Aree Nere
             </h3>
             <input
               type="checkbox"
@@ -490,7 +685,7 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
           </div>
 
           {profile.autoTrimBlackBorders && (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               <div className="grid grid-cols-2 gap-1.5 text-xs">
                 <button
                   type="button"
@@ -534,117 +729,24 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
                   className="w-full accent-blue-700"
                 />
               </div>
-
-              <div className="space-y-1">
-                <div className="flex justify-between text-xs">
-                  <span className="text-slate-600">Pulizia frangia bordo</span>
-                  <span className="font-mono tabular-nums font-semibold text-slate-900">
-                    {profile.safetyMarginPx} px
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={16}
-                  value={profile.safetyMarginPx}
-                  onChange={(e) =>
-                    onUpdateProfile({ safetyMarginPx: Number(e.target.value) })
-                  }
-                  className="w-full accent-blue-700"
-                />
-              </div>
-
-              {stitchMeta && (
-                <div className="text-[10px] font-mono tabular-nums text-slate-500 bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
-                  Rilevato SX: {stitchMeta.leftBorderPx} · DX: {stitchMeta.rightBorderPx}
-                </div>
-              )}
             </div>
           )}
         </section>
 
-        {/* 2. Manual Trim Margins (Independent SX / DX) */}
+        {/* 3. Allineamento Reciproco SX ↔ DX */}
         <section className="pt-4 border-t border-slate-200 space-y-3">
           <div className="flex items-center justify-between">
-            <h3 className="font-display text-xs font-bold text-slate-900">
-              Rifilatura Margini (%)
+            <h3 className="font-display text-xs font-bold text-slate-900 flex items-center gap-1.5">
+              <AlignHorizontalJustifyCenter className="w-3.5 h-3.5 text-blue-700" />
+              Allineamento Reciproco SX ↔ DX
             </h3>
-            <div className="inline-flex bg-slate-100 p-0.5 rounded border border-slate-200 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setTrimTab('left')}
-                className={`px-2 py-0.5 rounded font-semibold ${
-                  trimTab === 'left' ? 'bg-white text-blue-800' : 'text-slate-600'
-                }`}
-              >
-                Facciata SX
-              </button>
-              <button
-                type="button"
-                onClick={() => setTrimTab('right')}
-                className={`px-2 py-0.5 rounded font-semibold ${
-                  trimTab === 'right' ? 'bg-white text-blue-800' : 'text-slate-600'
-                }`}
-              >
-                Facciata DX
-              </button>
-            </div>
-          </div>
-
-          {(
-            [
-              ['Interno (piega centrale)', 'inner', 15],
-              ['Esterno (bordo foglio)', 'outer', 18],
-              ['Margine superiore', 'top', 15],
-              ['Margine inferiore', 'bottom', 15],
-            ] as const
-          ).map(([label, key, maxVal]) => (
-            <div key={key} className="space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="text-slate-600">{label}</span>
-                <span className="font-mono tabular-nums font-semibold text-slate-900">
-                  {activeTrim[key].toFixed(1)}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={maxVal}
-                step={0.5}
-                value={activeTrim[key]}
-                onChange={(e) => updateTrimField(key, Number(e.target.value))}
-                className="w-full accent-blue-700"
-              />
-            </div>
-          ))}
-        </section>
-
-        {/* 3. Row Alignment & Seam Stitching */}
-        <section className="pt-4 border-t border-slate-200 space-y-3">
-          <h3 className="font-display text-xs font-bold text-slate-900 flex items-center gap-1.5">
-            <AlignHorizontalJustifyCenter className="w-3.5 h-3.5 text-blue-700" />
-            Allineamento Righe &amp; Cucitura
-          </h3>
-
-          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
-            <span>Allinea righe automaticamente (SX↔DX)</span>
             <input
               type="checkbox"
               checked={profile.autoAlignRows}
               onChange={(e) => onUpdateProfile({ autoAlignRows: e.target.checked })}
               className="rounded border-slate-300 text-blue-700"
             />
-          </label>
-
-          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
-            <span>Auto-raddrizza inclinazione facciate</span>
-            <input
-              type="checkbox"
-              checked={profile.autoDeskewHalves}
-              onChange={(e) => onUpdateProfile({ autoDeskewHalves: e.target.checked })}
-              className="rounded border-slate-300 text-blue-700"
-            />
-          </label>
+          </div>
 
           <div className="space-y-1">
             <div className="flex justify-between text-xs">
@@ -682,43 +784,146 @@ export const RegisterCropAlignStep: React.FC<RegisterCropAlignStepProps> = ({
               className="w-full accent-blue-700"
             />
           </div>
+        </section>
 
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-600">Sovrapposizione / Spazio cucitura</span>
-              <span className="font-mono tabular-nums font-semibold text-slate-900">
-                {activeSeamGap > 0 ? `+${activeSeamGap.toFixed(1)}%` : `${activeSeamGap.toFixed(1)}%`}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={-4}
-              max={2}
-              step={0.2}
-              value={activeSeamGap}
-              onChange={(e) => updateGeom('seamGapPct', Number(e.target.value))}
-              className="w-full accent-blue-700"
-            />
-          </div>
+        {/* 4. Collapsible Advanced Trims & Seam Stitching (reduces visual clutter) */}
+        <section className="pt-3 border-t border-slate-200">
+          <button
+            type="button"
+            onClick={() => setShowAdvancedTrims((v) => !v)}
+            className="w-full flex items-center justify-between py-1 text-xs font-semibold text-slate-700 hover:text-slate-900"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+              Rifilatura Margini &amp; Cucitura Avanzata
+            </span>
+            {showAdvancedTrims ? (
+              <ChevronUp className="w-4 h-4 text-slate-400" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-400" />
+            )}
+          </button>
 
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-600">Sfumatura giunzione centrale</span>
-              <span className="font-mono tabular-nums font-semibold text-slate-900">
-                {profile.seamFeatherPx} px
-              </span>
+          {showAdvancedTrims && (
+            <div className="mt-3 space-y-3 pt-2 border-t border-slate-100">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-600">
+                  Margini (%)
+                </span>
+                <div className="inline-flex bg-slate-100 p-0.5 rounded border border-slate-200 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTrimTab('left')}
+                    className={`px-2 py-0.5 rounded font-semibold ${
+                      trimTab === 'left' ? 'bg-white text-blue-800' : 'text-slate-600'
+                    }`}
+                  >
+                    SX
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrimTab('right')}
+                    className={`px-2 py-0.5 rounded font-semibold ${
+                      trimTab === 'right' ? 'bg-white text-blue-800' : 'text-slate-600'
+                    }`}
+                  >
+                    DX
+                  </button>
+                </div>
+              </div>
+
+              {(
+                [
+                  ['Interno (piega centrale)', 'inner', 15],
+                  ['Esterno (bordo foglio)', 'outer', 18],
+                  ['Superiore', 'top', 15],
+                  ['Inferiore', 'bottom', 15],
+                ] as const
+              ).map(([label, key, maxVal]) => (
+                <div key={key} className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-600">{label}</span>
+                    <span className="font-mono tabular-nums font-semibold text-slate-900">
+                      {activeTrim[key].toFixed(1)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={maxVal}
+                    step={0.5}
+                    value={activeTrim[key]}
+                    onChange={(e) => updateTrimField(key, Number(e.target.value))}
+                    className="w-full accent-blue-700"
+                  />
+                </div>
+              ))}
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-600">Pulizia frangia bordo nero</span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-900">
+                    {profile.safetyMarginPx} px
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={16}
+                  value={profile.safetyMarginPx}
+                  onChange={(e) =>
+                    onUpdateProfile({ safetyMarginPx: Number(e.target.value) })
+                  }
+                  className="w-full accent-blue-700"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-600">Sovrapposizione / Spazio cucitura</span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-900">
+                    {activeSeamGap > 0
+                      ? `+${activeSeamGap.toFixed(1)}%`
+                      : `${activeSeamGap.toFixed(1)}%`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-4}
+                  max={2}
+                  step={0.2}
+                  value={activeSeamGap}
+                  onChange={(e) => updateGeom('seamGapPct', Number(e.target.value))}
+                  className="w-full accent-blue-700"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-600">Sfumatura giunzione centrale</span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-900">
+                    {profile.seamFeatherPx} px
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={18}
+                  value={profile.seamFeatherPx}
+                  onChange={(e) =>
+                    onUpdateProfile({ seamFeatherPx: Number(e.target.value) })
+                  }
+                  className="w-full accent-blue-700"
+                />
+              </div>
+
+              {stitchMeta && (
+                <div className="text-[10px] font-mono tabular-nums text-slate-500 bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
+                  Bordi neri rilevati · SX: {stitchMeta.leftBorderPx} · DX: {stitchMeta.rightBorderPx}
+                </div>
+              )}
             </div>
-            <input
-              type="range"
-              min={0}
-              max={18}
-              value={profile.seamFeatherPx}
-              onChange={(e) =>
-                onUpdateProfile({ seamFeatherPx: Number(e.target.value) })
-              }
-              className="w-full accent-blue-700"
-            />
-          </div>
+          )}
         </section>
       </aside>
     </div>

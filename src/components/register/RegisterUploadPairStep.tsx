@@ -524,14 +524,14 @@ export const RegisterUploadPairStep: React.FC<RegisterUploadPairStepProps> = ({
 
   const modeButtons: Array<{ id: RegisterPairingMode; label: string; desc: string }> = [
     {
+      id: 'single_alternating',
+      label: 'PDF Unico Alternato',
+      desc: 'Default: Pag. 1 SX, Pag. 2 DX, Pag. 3 SX...',
+    },
+    {
       id: 'two_files',
       label: 'Due PDF (SX + DX)',
       desc: 'Prima parte + Seconda parte separati',
-    },
-    {
-      id: 'single_alternating',
-      label: 'PDF Unico Alternato',
-      desc: 'Pag. 1 SX, Pag. 2 DX, Pag. 3 SX...',
     },
     {
       id: 'single_halves',
@@ -553,16 +553,62 @@ export const RegisterUploadPairStep: React.FC<RegisterUploadPairStepProps> = ({
     if (!blankInsertRequest) return null;
     const { index, side } = blankInsertRequest;
     const sideLabel = side === 'left' ? 'SX (Sinistra)' : 'DX (Destra)';
+
+    if (profile.pairingMode === 'single_alternating') {
+      const swap = profile.swapAlternatingStart;
+      const flat: Array<SpreadHalfSlot | null> = [];
+      for (const sp of spreads) {
+        if (swap) flat.push(sp.right, sp.left);
+        else flat.push(sp.left, sp.right);
+      }
+      const slotOffset = side === 'left' ? (swap ? 1 : 0) : (swap ? 0 : 1);
+      const flatPos = index * 2 + slotOffset;
+      const firstEmptyAfter = flat.findIndex((slot, k) => k > flatPos && slot === null);
+
+      const nonNullTail = flat.length > 0 && flat[flat.length - 1] !== null;
+      const pushSpreads = nonNullTail ? spreads.length + 1 : spreads.length;
+
+      if (firstEmptyAfter !== -1) {
+        const targetSpreadNum = Math.floor(firstEmptyAfter / 2) + 1;
+        const targetSideLabel =
+          (firstEmptyAfter % 2 === 0) !== swap ? 'SX' : 'DX';
+        return {
+          title: `Inserisci Plancia Vuota — Prospetto #${index + 1} (${sideLabel})`,
+          subtitle:
+            'Modalità PDF Unico Alternato: le plance scorrono nella sequenza lineare SX → DX → SX → DX.',
+          pushMeta: `${spreads.length} → ${pushSpreads} prospetti`,
+          pushDescription: `Inserisce una plancia vuota qui e spinge in avanti tutte le facciate successive fino alla fine del registro.`,
+          balanceDisabled: false,
+          balanceMeta: `Riassorbe slot #${targetSpreadNum} ${targetSideLabel} (${spreads.length} invariati)`,
+          balanceDescription: `Inserisce una plancia vuota al prospetto #${index + 1} (${side === 'left' ? 'SX' : 'DX'}) e fa scorrere le facciate successive solo fino allo slot vuoto del prospetto #${targetSpreadNum} (${targetSideLabel}), pareggiando il conteggio senza aumentare i prospetti.`,
+          balanceDisabledReason: undefined,
+        };
+      }
+
+      return {
+        title: `Inserisci Plancia Vuota — Prospetto #${index + 1} (${sideLabel})`,
+        subtitle:
+          'Modalità PDF Unico Alternato: le plance scorrono nella sequenza lineare SX → DX → SX → DX.',
+        pushMeta: `${spreads.length} → ${spreads.length + 1} prospetti`,
+        pushDescription: `Inserisce una plancia vuota qui e spinge in avanti tutte le facciate successive (l'ultima facciata passerà al nuovo prospetto #${spreads.length + 1}).`,
+        balanceDisabled: false,
+        balanceMeta: `${spreads.length} → ${spreads.length + 1} prospetti (pari)`,
+        balanceDescription: `Inserisce una plancia vuota qui e aggiunge una chiusura vuota in coda così tutti i prospetti rimangono accoppiati in numero pari.`,
+        balanceDisabledReason: undefined,
+      };
+    }
+
     const stream = spreads.map((s) => (side === 'left' ? s.left : s.right));
-    const firstEmptyIdx = stream.findIndex((slot, k) => k >= index && slot === null);
+    // Strictly k > index so an existing empty slot at `index` is never matched as no-op
+    const firstEmptyIdx = stream.findIndex((slot, k) => k > index && slot === null);
     const hasTrailingNonNull = stream.length > 0 && stream[stream.length - 1] !== null;
     const pushTotal = hasTrailingNonNull ? spreads.length + 1 : spreads.length;
 
     return {
-      title: `Inserisci Pagina Vuota — Prospetto #${index + 1} (${sideLabel})`,
+      title: `Inserisci Plancia Vuota — Prospetto #${index + 1} (${sideLabel})`,
       subtitle: 'Scegli come gestire le facciate successive di questo lato.',
       pushMeta: `${spreads.length} → ${pushTotal} prospetti`,
-      pushDescription: `Inserisce uno slot vuoto al prospetto #${index + 1} (${side === 'left' ? 'SX' : 'DX'}) e spinge in avanti tutte le facciate successive fino alla fine del registro.`,
+      pushDescription: `Inserisce una plancia vuota al prospetto #${index + 1} (${side === 'left' ? 'SX' : 'DX'}) e spinge in avanti tutte le facciate successive fino alla fine del registro.`,
       balanceDisabled: firstEmptyIdx === -1,
       balanceMeta:
         firstEmptyIdx !== -1
@@ -570,11 +616,11 @@ export const RegisterUploadPairStep: React.FC<RegisterUploadPairStepProps> = ({
           : undefined,
       balanceDescription:
         firstEmptyIdx !== -1
-          ? `Inserisce uno slot vuoto al prospetto #${index + 1} e fa scorrere le facciate ${side === 'left' ? 'SX' : 'DX'} solo fino al primo slot vuoto disponibile (#${firstEmptyIdx + 1}), pareggiando il conteggio senza aumentare il numero di prospetti.`
+          ? `Inserisce una plancia vuota al prospetto #${index + 1} e fa scorrere le facciate ${side === 'left' ? 'SX' : 'DX'} solo fino al primo slot vuoto successivo (#${firstEmptyIdx + 1}), pareggiando il conteggio senza aumentare il numero di prospetti.`
           : '',
-      balanceDisabledReason: `Su lato ${side === 'left' ? 'SX' : 'DX'} non ci sono slot vuoti successivi da riassorbire dal prospetto #${index + 1} in poi. Usa "Spinge tutte le successive" per non perdere pagine scansionate.`,
+      balanceDisabledReason: `Su lato ${side === 'left' ? 'SX' : 'DX'} non ci sono slot vuoti successivi dopo il prospetto #${index + 1} da riassorbire. Usa "Spinge tutte le successive" per non perdere pagine scansionate.`,
     };
-  }, [blankInsertRequest, spreads]);
+  }, [blankInsertRequest, spreads, profile.pairingMode, profile.swapAlternatingStart]);
 
   const openDualPlateAtFirstRelevant = () => {
     if (spreads.length === 0) return;
@@ -586,7 +632,7 @@ export const RegisterUploadPairStep: React.FC<RegisterUploadPairStepProps> = ({
   };
 
   return (
-    <div className="p-5 space-y-5 max-w-[1440px] mx-auto">
+    <div className="p-5 space-y-5 max-w-[1640px] mx-auto">
       {/* 2-Step Guided Wizard Stepper */}
       <div className="bg-white border border-slate-200 rounded-lg p-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -1183,7 +1229,7 @@ export const RegisterUploadPairStep: React.FC<RegisterUploadPairStepProps> = ({
               Nessun prospetto corrisponde al filtro selezionato.
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
               {filteredEntries.map(({ spread, index }) => {
                 const report = coherenceReports.get(spread.id);
                 const leftSrc = spread.left ? sourceMap.get(spread.left.fileId) : undefined;
@@ -1546,6 +1592,7 @@ export const RegisterUploadPairStep: React.FC<RegisterUploadPairStepProps> = ({
           onSwapSpread={onSwapSpread}
           onMarkVerified={onMarkVerified}
           onApplySuggestion={onApplySuggestion}
+          isChildModalOpen={Boolean(blankInsertRequest)}
         />
       )}
 

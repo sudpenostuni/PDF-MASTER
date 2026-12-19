@@ -127,6 +127,7 @@ export interface PageItem {
   pageIndex: number; // 0-based index in the original file
   rotation: number; // degrees (0, 90, 180, 270)
   isBlank?: boolean;
+  registerSide?: 'left' | 'right';
 }
 
 export interface PDFFile {

@@ -12,6 +12,7 @@ function cloneProfile(p: RegisterProfile): RegisterProfile {
     ...p,
     leftTrim: { ...p.leftTrim },
     rightTrim: { ...p.rightTrim },
+    deskewOptions: { ...p.deskewOptions },
     shadowOptions: { ...p.shadowOptions },
   };
 }
@@ -28,17 +29,37 @@ export function loadRegisterProfiles(): RegisterProfile[] {
     }
     // Ensure every profile has valid nested structures by merging with baseline defaults
     const baseline = BUILT_IN_REGISTER_PROFILES[0];
-    return parsed.map((item: Partial<RegisterProfile>) => ({
-      ...cloneProfile(baseline),
-      ...item,
-      id: typeof item.id === 'string' && item.id ? item.id : uuidv4(),
-      name: typeof item.name === 'string' && item.name.trim() ? item.name : 'Profilo Registro',
-      notes: typeof item.notes === 'string' ? item.notes : '',
-      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
-      leftTrim: { ...baseline.leftTrim, ...(item.leftTrim ?? {}) },
-      rightTrim: { ...baseline.rightTrim, ...(item.rightTrim ?? {}) },
-      shadowOptions: { ...baseline.shadowOptions, ...(item.shadowOptions ?? {}) },
-    }));
+    return parsed.map((item: Partial<RegisterProfile>) => {
+      // If this is an untouched v1 built-in profile, seamlessly adopt v2 defaults
+      // (single_alternating default + geometric auto-deskew enabled)
+      const builtInMatch =
+        item.isBuiltIn &&
+        item.updatedAt === '2026-01-01T00:00:00.000Z'
+          ? BUILT_IN_REGISTER_PROFILES.find((b) => b.id === item.id)
+          : undefined;
+      if (builtInMatch) {
+        return cloneProfile(builtInMatch);
+      }
+
+      return {
+        ...cloneProfile(baseline),
+        ...item,
+        id: typeof item.id === 'string' && item.id ? item.id : uuidv4(),
+        name:
+          typeof item.name === 'string' && item.name.trim()
+            ? item.name
+            : 'Profilo Registro',
+        notes: typeof item.notes === 'string' ? item.notes : '',
+        updatedAt:
+          typeof item.updatedAt === 'string'
+            ? item.updatedAt
+            : new Date().toISOString(),
+        leftTrim: { ...baseline.leftTrim, ...(item.leftTrim ?? {}) },
+        rightTrim: { ...baseline.rightTrim, ...(item.rightTrim ?? {}) },
+        deskewOptions: { ...baseline.deskewOptions, ...(item.deskewOptions ?? {}) },
+        shadowOptions: { ...baseline.shadowOptions, ...(item.shadowOptions ?? {}) },
+      };
+    });
   } catch {
     return BUILT_IN_REGISTER_PROFILES.map(cloneProfile);
   }
@@ -91,7 +112,7 @@ export function exportProfilesToJson(profiles: RegisterProfile[]): string {
   return JSON.stringify(
     {
       format: 'gestione-registri-profiles',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       profiles,
     },
@@ -122,11 +143,15 @@ export function parseImportedProfilesJson(jsonText: string): RegisterProfile[] {
       ...item,
       id: uuidv4(),
       isBuiltIn: false,
-      name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Profilo Importato',
+      name:
+        typeof item.name === 'string' && item.name.trim()
+          ? item.name.trim()
+          : 'Profilo Importato',
       notes: typeof item.notes === 'string' ? item.notes : '',
       updatedAt: new Date().toISOString(),
       leftTrim: { ...baseline.leftTrim, ...(item.leftTrim ?? {}) },
       rightTrim: { ...baseline.rightTrim, ...(item.rightTrim ?? {}) },
+      deskewOptions: { ...baseline.deskewOptions, ...(item.deskewOptions ?? {}) },
       shadowOptions: { ...baseline.shadowOptions, ...(item.shadowOptions ?? {}) },
     };
   });

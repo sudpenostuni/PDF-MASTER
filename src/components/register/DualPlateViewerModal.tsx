@@ -47,6 +47,7 @@ interface DualPlateViewerModalProps {
   onSwapSpread: (index: number) => void;
   onMarkVerified: (spreadId: string) => void;
   onApplySuggestion: (index: number, type: CoherenceSuggestionType) => void;
+  isChildModalOpen?: boolean;
 }
 
 export const DualPlateViewerModal: React.FC<DualPlateViewerModalProps> = ({
@@ -63,6 +64,7 @@ export const DualPlateViewerModal: React.FC<DualPlateViewerModalProps> = ({
   onSwapSpread,
   onMarkVerified,
   onApplySuggestion,
+  isChildModalOpen = false,
 }) => {
   const safeIndex = Math.max(0, Math.min(spreads.length - 1, currentIndex));
   const spread = spreads[safeIndex];
@@ -81,8 +83,9 @@ export const DualPlateViewerModal: React.FC<DualPlateViewerModalProps> = ({
     right: { w: number; h: number } | null;
   }>({ left: null, right: null });
 
-  // Keyboard navigation
+  // Keyboard navigation (paused while InsertBlankPageModal is open on top)
   useEffect(() => {
+    if (isChildModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT')) {
@@ -103,7 +106,7 @@ export const DualPlateViewerModal: React.FC<DualPlateViewerModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [safeIndex, spreads.length, onChangeIndex, onClose]);
+  }, [safeIndex, spreads.length, onChangeIndex, onClose, isChildModalOpen]);
 
   // Render crisp full-page dual plates (Left & Right)
   useEffect(() => {
@@ -179,7 +182,18 @@ export const DualPlateViewerModal: React.FC<DualPlateViewerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [spread, sourceMap, profile, applyTrim]);
+  }, [
+    spread?.id,
+    spread?.left?.fileId,
+    spread?.left?.pageIndex,
+    spread?.left?.rotationOverride,
+    spread?.right?.fileId,
+    spread?.right?.pageIndex,
+    spread?.right?.rotationOverride,
+    sourceMap,
+    profile,
+    applyTrim,
+  ]);
 
   if (!spread) return null;
 

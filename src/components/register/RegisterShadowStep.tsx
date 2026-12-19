@@ -4,10 +4,11 @@ import {
   ChevronRight,
   ZoomIn,
   ZoomOut,
-  Sun,
+  BookOpenCheck,
   Loader2,
   Palette,
   SlidersHorizontal,
+  Wand2,
 } from 'lucide-react';
 import { renderRegisterPreviewHalf } from '../../lib/register-batch';
 import {
@@ -26,6 +27,53 @@ import {
   type SpreadPair,
   type SpreadOverrides,
 } from '../../lib/register-types';
+
+interface ShadowPreset {
+  id: string;
+  label: string;
+  desc: string;
+  values: Partial<ShadowRemovalOptions>;
+}
+
+// Reused directly from RemoveShadowModal for proven adaptive background normalization
+const SHADOW_PRESETS: ShadowPreset[] = [
+  {
+    id: 'register',
+    label: 'Registri / Penna blu',
+    desc: 'Manoscritti e tabelle a colori',
+    values: {
+      strength: 85,
+      whiteCleanup: 55,
+      inkContrast: 35,
+      detailMode: 'standard',
+      keepColor: true,
+    },
+  },
+  {
+    id: 'deep',
+    label: 'Ombra molto scura',
+    desc: 'Rilegature spesse e curve forti',
+    values: {
+      strength: 95,
+      whiteCleanup: 65,
+      inkContrast: 45,
+      detailMode: 'fine',
+      keepColor: true,
+    },
+  },
+  {
+    id: 'bw_print',
+    label: 'Stampa B/N pulita',
+    desc: 'Grigi nitidi risparmio toner',
+    values: {
+      strength: 90,
+      whiteCleanup: 65,
+      inkContrast: 50,
+      detailMode: 'standard',
+      keepColor: false,
+    },
+  },
+];
 
 interface RegisterShadowStepProps {
   profile: RegisterProfile;
@@ -63,7 +111,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
   const stageBoxRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
-  // Compose stitched spread (before shadow cleanup) whenever spread/geometry changes
+  // Compose stitched spread (before shadow cleanup) whenever spread/geometry/deskew changes
   useEffect(() => {
     if (!currentSpread) {
       setStitchedBefore(null);
@@ -164,6 +212,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
     profile.rightTrim,
     profile.autoAlignRows,
     profile.autoDeskewHalves,
+    profile.deskewOptions,
     profile.defaultVerticalOffsetPct,
     profile.defaultRightScalePct,
     profile.seamGapPct,
@@ -250,6 +299,13 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
   const updateShadow = (patch: Partial<ShadowRemovalOptions>) => {
     onUpdateProfile({
       shadowOptions: { ...profile.shadowOptions, ...patch },
+    });
+  };
+
+  const applyPreset = (preset: ShadowPreset) => {
+    onUpdateProfile({
+      enableShadowRemoval: true,
+      shadowOptions: { ...profile.shadowOptions, ...preset.values },
     });
   };
 
@@ -395,13 +451,13 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
         </div>
       </div>
 
-      {/* Right Shadow Controls Panel */}
-      <aside className="w-[340px] shrink-0 bg-white border-l border-slate-200 overflow-y-auto p-4 space-y-5">
-        <div className="space-y-3">
+      {/* Right Shadow Controls Panel (powered by RemoveShadowModal engine & presets) */}
+      <aside className="w-[340px] shrink-0 bg-white border-l border-slate-200 overflow-y-auto p-4 space-y-4">
+        <div className="space-y-2">
           <div className="flex items-center justify-between">
             <h3 className="font-display text-xs font-bold text-slate-900 flex items-center gap-1.5">
-              <Sun className="w-3.5 h-3.5 text-blue-700" />
-              Pulizia Ombra &amp; Carta Gialla
+              <BookOpenCheck className="w-3.5 h-3.5 text-indigo-700" />
+              Rimuovi Ombra Rilegatura
             </h3>
             <input
               type="checkbox"
@@ -409,15 +465,48 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
               onChange={(e) =>
                 onUpdateProfile({ enableShadowRemoval: e.target.checked })
               }
-              className="rounded border-slate-300 text-blue-700"
+              className="rounded border-slate-300 text-indigo-700"
             />
           </div>
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Normalizza lo sfondo scuro della rilegatura e le ombre di curvatura preservando nitide le righe stampate, la calligrafia e i timbri.
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            Normalizzazione adattiva dello sfondo: elimina l&apos;ombra centrale preservando scrittura e tabelle.
           </p>
         </div>
 
-        <div className="pt-3 border-t border-slate-200 space-y-4">
+        {/* 1-Click Proven Presets from RemoveShadowModal */}
+        <div className="pt-3 border-t border-slate-200 space-y-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+            <Wand2 className="w-3 h-3 text-indigo-600" />
+            Preset Rapidi
+          </span>
+          <div className="space-y-1.5">
+            {SHADOW_PRESETS.map((preset) => {
+              const isMatch =
+                profile.enableShadowRemoval &&
+                profile.shadowOptions.strength === preset.values.strength &&
+                profile.shadowOptions.whiteCleanup === preset.values.whiteCleanup &&
+                profile.shadowOptions.inkContrast === preset.values.inkContrast &&
+                profile.shadowOptions.keepColor === preset.values.keepColor;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => applyPreset(preset)}
+                  className={`w-full text-left px-2.5 py-2 rounded-md border transition-colors ${
+                    isMatch
+                      ? 'bg-indigo-50 border-indigo-300 text-indigo-950'
+                      : 'bg-slate-50/70 border-slate-200 hover:border-indigo-300 hover:bg-white text-slate-800'
+                  }`}
+                >
+                  <div className="text-xs font-semibold leading-tight">{preset.label}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">{preset.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-slate-200 space-y-3.5">
           <div className="space-y-1">
             <div className="flex justify-between text-xs">
               <span className="text-slate-600">Intensità rimozione ombra</span>
@@ -432,7 +521,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
               disabled={!profile.enableShadowRemoval}
               value={profile.shadowOptions.strength}
               onChange={(e) => updateShadow({ strength: Number(e.target.value) })}
-              className="w-full accent-blue-700 disabled:opacity-40"
+              className="w-full accent-indigo-700 disabled:opacity-40"
             />
           </div>
 
@@ -446,11 +535,11 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
             <input
               type="range"
               min={0}
-              max={60}
+              max={80}
               disabled={!profile.enableShadowRemoval}
               value={profile.shadowOptions.whiteCleanup}
               onChange={(e) => updateShadow({ whiteCleanup: Number(e.target.value) })}
-              className="w-full accent-blue-700 disabled:opacity-40"
+              className="w-full accent-indigo-700 disabled:opacity-40"
             />
           </div>
 
@@ -463,12 +552,12 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
             </div>
             <input
               type="range"
-              min={30}
+              min={0}
               max={100}
               disabled={!profile.enableShadowRemoval}
               value={profile.shadowOptions.inkContrast}
               onChange={(e) => updateShadow({ inkContrast: Number(e.target.value) })}
-              className="w-full accent-blue-700 disabled:opacity-40"
+              className="w-full accent-indigo-700 disabled:opacity-40"
             />
           </div>
 
@@ -491,7 +580,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
                   onClick={() => updateShadow({ detailMode: mode })}
                   className={`py-1.5 rounded border font-semibold disabled:opacity-40 ${
                     profile.shadowOptions.detailMode === mode
-                      ? 'bg-blue-50 border-blue-300 text-blue-800'
+                      ? 'bg-indigo-50 border-indigo-300 text-indigo-800'
                       : 'bg-white border-slate-200 text-slate-600'
                   }`}
                 >
@@ -504,7 +593,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
           <div className="pt-3 border-t border-slate-200 space-y-2.5">
             <label className="flex items-start justify-between gap-2 text-xs text-slate-700 cursor-pointer">
               <span className="flex items-center gap-1.5">
-                <Palette className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                <Palette className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
                 <span>Preserva colori (penna blu, timbri rossi)</span>
               </span>
               <input
@@ -512,7 +601,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
                 disabled={!profile.enableShadowRemoval}
                 checked={profile.shadowOptions.keepColor}
                 onChange={(e) => updateShadow({ keepColor: e.target.checked })}
-                className="rounded border-slate-300 text-blue-700 mt-0.5"
+                className="rounded border-slate-300 text-indigo-700 mt-0.5"
               />
             </label>
 
@@ -523,9 +612,50 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
                 disabled={!profile.enableShadowRemoval}
                 checked={profile.shadowOptions.cleanCenterGutter}
                 onChange={(e) => updateShadow({ cleanCenterGutter: e.target.checked })}
-                className="rounded border-slate-300 text-blue-700 mt-0.5"
+                className="rounded border-slate-300 text-indigo-700 mt-0.5"
               />
             </label>
+
+            {profile.enableShadowRemoval && profile.shadowOptions.cleanCenterGutter && (
+              <div className="pl-2 border-l-2 border-indigo-200 space-y-2.5 py-1">
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-600">Posizione piega centrale</span>
+                    <span className="font-mono tabular-nums font-semibold text-slate-800">
+                      {profile.shadowOptions.gutterPosition}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={35}
+                    max={65}
+                    value={profile.shadowOptions.gutterPosition}
+                    onChange={(e) =>
+                      updateShadow({ gutterPosition: Number(e.target.value) })
+                    }
+                    className="w-full accent-indigo-700"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-600">Larghezza fascia piega</span>
+                    <span className="font-mono tabular-nums font-semibold text-slate-800">
+                      {profile.shadowOptions.gutterWidth}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={24}
+                    value={profile.shadowOptions.gutterWidth}
+                    onChange={(e) =>
+                      updateShadow({ gutterWidth: Number(e.target.value) })
+                    }
+                    className="w-full accent-indigo-700"
+                  />
+                </div>
+              </div>
+            )}
 
             <label className="flex items-start justify-between gap-2 text-xs text-slate-700 cursor-pointer pt-2 border-t border-slate-100">
               <span>Escludi pulizia ombra solo per prospetto #{safeIndex + 1}</span>
@@ -538,7 +668,7 @@ export const RegisterShadowStep: React.FC<RegisterShadowStepProps> = ({
                     skipShadowRemoval: e.target.checked ? true : undefined,
                   })
                 }
-                className="rounded border-slate-300 text-blue-700 mt-0.5"
+                className="rounded border-slate-300 text-indigo-700 mt-0.5"
               />
             </label>
           </div>

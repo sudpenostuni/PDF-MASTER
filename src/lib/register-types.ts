@@ -2,7 +2,9 @@ import {
   type ShadowRemovalOptions,
   type ShadowOutputQuality,
   type CpuPowerMode,
+  type DeskewOptions,
   DEFAULT_SHADOW_REMOVAL_OPTIONS,
+  DEFAULT_DESKEW_OPTIONS,
 } from './image-processors';
 
 export type RightAngle = 0 | 90 | 180 | 270;
@@ -54,9 +56,10 @@ export interface RegisterProfile {
   leftTrim: HalfTrimMargins;
   rightTrim: HalfTrimMargins;
 
-  // 3. Row alignment & geometric stitching
+  // 3. Geometric Deskew, Row alignment & stitching
   autoAlignRows: boolean;
   autoDeskewHalves: boolean;
+  deskewOptions: DeskewOptions;
   /** Vertical offset applied to Right half relative to Left half (in preview-normalized % of height, -8 to +8) */
   defaultVerticalOffsetPct: number;
   /** Right half vertical scale match in % (94–106, 100 = exact height match) */
@@ -156,15 +159,26 @@ export const DEFAULT_HALF_TRIM: HalfTrimMargins = {
   inner: 1.0,
 };
 
+export const DEFAULT_REGISTER_DESKEW_OPTIONS: DeskewOptions = {
+  ...DEFAULT_DESKEW_OPTIONS,
+  pageMode: 'full',
+  maxAngle: 8,
+  geometryMode: 'all',
+  minAngleThreshold: 0.15,
+  manualOffset: 0,
+  autoCrop: false,
+  cpuPower: 'max',
+};
+
 export const BUILT_IN_REGISTER_PROFILES: RegisterProfile[] = [
   {
     id: 'ostuni-edilizia-alternato-90',
     name: 'Registro Edilizia Ostuni (Alternato ±90°)',
     notes:
-      'Calibrato sui grandi registri rilegati con scansione alternata dispari +90° / pari -90°, bande nere di abbondanza e penna blu/timbri rossi.',
-    updatedAt: '2026-01-01T00:00:00.000Z',
+      'Default PDF Unico Alternato (1-SX, 2-DX...) con rotazioni pari/dispari ±90°, rimozione bande nere, Deskew Geometrico automatico e pulizia ombra.',
+    updatedAt: '2026-01-02T00:00:00.000Z',
     isBuiltIn: true,
-    pairingMode: 'two_files',
+    pairingMode: 'single_alternating',
     swapAlternatingStart: false,
     leftOddRotation: 90,
     leftEvenRotation: 270,
@@ -177,7 +191,8 @@ export const BUILT_IN_REGISTER_PROFILES: RegisterProfile[] = [
     leftTrim: { top: 0, bottom: 0, outer: 0, inner: 1.5 },
     rightTrim: { top: 0, bottom: 0, outer: 0, inner: 1.5 },
     autoAlignRows: true,
-    autoDeskewHalves: false,
+    autoDeskewHalves: true,
+    deskewOptions: { ...DEFAULT_REGISTER_DESKEW_OPTIONS },
     defaultVerticalOffsetPct: 0,
     defaultRightScalePct: 100,
     seamGapPct: 0,
@@ -186,9 +201,9 @@ export const BUILT_IN_REGISTER_PROFILES: RegisterProfile[] = [
     shadowOptions: {
       ...DEFAULT_SHADOW_REMOVAL_OPTIONS,
       strength: 85,
-      whiteCleanup: 28,
-      inkContrast: 85,
-      detailMode: 'fine',
+      whiteCleanup: 55,
+      inkContrast: 35,
+      detailMode: 'standard',
       keepColor: true,
       cleanCenterGutter: false,
       qualityMode: 'original',
@@ -199,46 +214,11 @@ export const BUILT_IN_REGISTER_PROFILES: RegisterProfile[] = [
     cpuPower: 'max',
   },
   {
-    id: 'registro-standard-fisso',
-    name: 'Registro Standard (Orientamento Fisso)',
-    notes:
-      'Due file PDF separati (Prima Parte SX e Seconda Parte DX) già dritti o con rotazione uniforme su tutte le pagine.',
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    isBuiltIn: true,
-    pairingMode: 'two_files',
-    swapAlternatingStart: false,
-    leftOddRotation: 0,
-    leftEvenRotation: 0,
-    rightOddRotation: 0,
-    rightEvenRotation: 0,
-    autoTrimBlackBorders: true,
-    blackThreshold: 52,
-    borderMode: 'crop',
-    safetyMarginPx: 6,
-    leftTrim: { top: 0, bottom: 0, outer: 0, inner: 1.0 },
-    rightTrim: { top: 0, bottom: 0, outer: 0, inner: 1.0 },
-    autoAlignRows: true,
-    autoDeskewHalves: false,
-    defaultVerticalOffsetPct: 0,
-    defaultRightScalePct: 100,
-    seamGapPct: 0,
-    seamFeatherPx: 4,
-    enableShadowRemoval: true,
-    shadowOptions: {
-      ...DEFAULT_SHADOW_REMOVAL_OPTIONS,
-      keepColor: false,
-      cpuPower: 'max',
-    },
-    qualityMode: 'original',
-    uniformPageSize: true,
-    cpuPower: 'max',
-  },
-  {
     id: 'registro-pdf-unico-alternato',
-    name: 'PDF Unico Alternato (1-SX, 2-DX)',
+    name: 'PDF Unico Alternato (Orientamento 0°)',
     notes:
-      'Un solo file PDF contenente le facciate sinistra e destra in sequenza alternata con pulizia bordi neri e allineamento righe.',
-    updatedAt: '2026-01-01T00:00:00.000Z',
+      'Un solo file PDF con facciate sinistra e destra alternate già dritte (0°), Deskew Geometrico automatico e allineamento righe.',
+    updatedAt: '2026-01-02T00:00:00.000Z',
     isBuiltIn: true,
     pairingMode: 'single_alternating',
     swapAlternatingStart: false,
@@ -253,7 +233,44 @@ export const BUILT_IN_REGISTER_PROFILES: RegisterProfile[] = [
     leftTrim: { top: 0, bottom: 0, outer: 0, inner: 1.0 },
     rightTrim: { top: 0, bottom: 0, outer: 0, inner: 1.0 },
     autoAlignRows: true,
-    autoDeskewHalves: false,
+    autoDeskewHalves: true,
+    deskewOptions: { ...DEFAULT_REGISTER_DESKEW_OPTIONS },
+    defaultVerticalOffsetPct: 0,
+    defaultRightScalePct: 100,
+    seamGapPct: 0,
+    seamFeatherPx: 4,
+    enableShadowRemoval: true,
+    shadowOptions: {
+      ...DEFAULT_SHADOW_REMOVAL_OPTIONS,
+      keepColor: true,
+      cpuPower: 'max',
+    },
+    qualityMode: 'original',
+    uniformPageSize: true,
+    cpuPower: 'max',
+  },
+  {
+    id: 'registro-standard-fisso',
+    name: 'Due PDF Separati (SX + DX)',
+    notes:
+      'Due file PDF separati (Prima Parte SX e Seconda Parte DX) con Deskew Geometrico automatico, rimozione bordi neri e allineamento righe.',
+    updatedAt: '2026-01-02T00:00:00.000Z',
+    isBuiltIn: true,
+    pairingMode: 'two_files',
+    swapAlternatingStart: false,
+    leftOddRotation: 0,
+    leftEvenRotation: 0,
+    rightOddRotation: 0,
+    rightEvenRotation: 0,
+    autoTrimBlackBorders: true,
+    blackThreshold: 52,
+    borderMode: 'crop',
+    safetyMarginPx: 6,
+    leftTrim: { top: 0, bottom: 0, outer: 0, inner: 1.0 },
+    rightTrim: { top: 0, bottom: 0, outer: 0, inner: 1.0 },
+    autoAlignRows: true,
+    autoDeskewHalves: true,
+    deskewOptions: { ...DEFAULT_REGISTER_DESKEW_OPTIONS },
     defaultVerticalOffsetPct: 0,
     defaultRightScalePct: 100,
     seamGapPct: 0,

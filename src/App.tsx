@@ -177,6 +177,39 @@ export default function PDFEditor() {
   const filesRef = useRef<PDFFile[]>(files);
   filesRef.current = files;
 
+  // Shared bidirectional asset sync between Gestione PDF and Modalità Registri
+  const [sharedAssetRevision, setSharedAssetRevision] = useState(0);
+  const suppressNextRevBumpRef = useRef(false);
+
+  useEffect(() => {
+    if (suppressNextRevBumpRef.current) {
+      suppressNextRevBumpRef.current = false;
+      return;
+    }
+    setSharedAssetRevision((r) => r + 1);
+  }, [files, pages]);
+
+  const handleSyncSharedAssetsFromRegister = useCallback(
+    (nextFiles: PDFFile[], nextPages: PageItem[]) => {
+      suppressNextRevBumpRef.current = true;
+      setFiles(nextFiles);
+      setPages(nextPages);
+      setSelectedPages(new Set());
+      setViewerPageIndex(null);
+    },
+    []
+  );
+
+  const handleClearSharedAssetsFromRegister = useCallback(() => {
+    clearThumbnailCache();
+    suppressNextRevBumpRef.current = true;
+    setFiles([]);
+    setPages([]);
+    setUndoStack([]);
+    setSelectedPages(new Set());
+    setViewerPageIndex(null);
+  }, []);
+
   const saveUndoSnapshot = useCallback(() => {
     const snapshot = {
       pages: pagesRef.current.map(p => ({ ...p })),
@@ -1771,6 +1804,12 @@ export default function PDFEditor() {
     {registerMounted && (
       <div className={appMode === 'register' ? 'block' : 'hidden'}>
         <RegisterWorkspace
+          isActive={appMode === 'register'}
+          sharedFiles={files}
+          sharedPages={pages}
+          sharedAssetRevision={sharedAssetRevision}
+          onSyncSharedAssetsFromRegister={handleSyncSharedAssetsFromRegister}
+          onClearSharedAssets={handleClearSharedAssetsFromRegister}
           onExitRegisterMode={() => setAppMode('pdf')}
           onOpenExportedPdfInEditor={async (bytes, fileName) => {
             await handleOpenExternalPdfInWorkspace(bytes, fileName);
