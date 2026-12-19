@@ -34,6 +34,8 @@ import { MergePdfModal } from '@/components/MergePdfModal';
 import { UnlockPdfModal } from '@/components/UnlockPdfModal';
 import { ProtectPdfModal } from '@/components/ProtectPdfModal';
 import { PageViewerModal } from '@/components/PageViewerModal';
+import { InsertBlankPageModal, type BlankPageInsertMode } from '@/components/InsertBlankPageModal';
+import { RegisterWorkspace } from '@/components/register/RegisterWorkspace';
 import { cn } from '@/lib/utils';
 import { SplitConfig } from '@/lib/pdf-utils';
 import { FileDown, Image as ImageIcon, FileText, Component } from 'lucide-react';
@@ -140,6 +142,12 @@ const MenuBar = ({ menus }: { menus: Menu[] }) => {
 };
 
 export default function PDFEditor() {
+  const [appMode, setAppMode] = useState<'pdf' | 'register'>('pdf');
+  const [registerMounted, setRegisterMounted] = useState(false);
+  const openRegisterMode = useCallback(() => {
+    setRegisterMounted(true);
+    setAppMode('register');
+  }, []);
   const [viewMode, setViewMode] = useState<'grid' | 'double'>('grid');
   const [showCover, setShowCover] = useState(true);
   const [files, setFiles] = useState<PDFFile[]>([]);
@@ -155,6 +163,7 @@ export default function PDFEditor() {
   const [isUnlockModalOpen, setIsUnlockModalOpen] = useState(false);
   const [isProtectModalOpen, setIsProtectModalOpen] = useState(false);
   const [viewerPageIndex, setViewerPageIndex] = useState<number | null>(null);
+  const [blankInsertAfterPageId, setBlankInsertAfterPageId] = useState<string | null>(null);
   const shadowModalPages = useMemo(
     () => (selectedPages.size > 0 ? pages.filter(p => selectedPages.has(p.id)) : pages),
     [pages, selectedPages]
@@ -188,6 +197,7 @@ export default function PDFEditor() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (appMode !== 'pdf') return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         const target = e.target as HTMLElement | null;
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -211,6 +221,7 @@ export default function PDFEditor() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    appMode,
     handleUndo,
     undoStack.length,
     isSplitModalOpen,
@@ -393,6 +404,14 @@ export default function PDFEditor() {
   const handleInsertBlankPage = (id: string) => {
     const index = pages.findIndex(p => p.id === id);
     if (index === -1) return;
+    setBlankInsertAfterPageId(id);
+  };
+
+  const confirmInsertBlankPage = (mode: BlankPageInsertMode) => {
+    if (!blankInsertAfterPageId) return;
+    const index = pages.findIndex(p => p.id === blankInsertAfterPageId);
+    setBlankInsertAfterPageId(null);
+    if (index === -1) return;
 
     saveUndoSnapshot();
     const newPage: PageItem = {
@@ -403,11 +422,42 @@ export default function PDFEditor() {
       isBlank: true,
     };
 
-    setPages(items => [
-      ...items.slice(0, index + 1),
-      newPage,
-      ...items.slice(index + 1)
-    ]);
+    if (mode === 'push_all') {
+      setPages(items => [
+        ...items.slice(0, index + 1),
+        newPage,
+        ...items.slice(index + 1),
+      ]);
+      return;
+    }
+
+    // 'balance_count': absorb the first subsequent blank page without growing total count;
+    // if none exists, balance total count to an even number (1 blank if odd, or +1 closing blank if even).
+    setPages(items => {
+      const nextBlankIdx = items.findIndex((p, k) => k > index && p.isBlank);
+      if (nextBlankIdx !== -1) {
+        const copy = [...items];
+        copy.splice(nextBlankIdx, 1);
+        copy.splice(index + 1, 0, newPage);
+        return copy;
+      }
+
+      const withInserted = [
+        ...items.slice(0, index + 1),
+        newPage,
+        ...items.slice(index + 1),
+      ];
+      if (withInserted.length % 2 === 1) {
+        withInserted.push({
+          id: uuidv4(),
+          fileId: 'blank',
+          pageIndex: -1,
+          rotation: 0,
+          isBlank: true,
+        });
+      }
+      return withInserted;
+    });
   };
 
   const handleInsertFile = (id: string) => {
@@ -1298,6 +1348,20 @@ export default function PDFEditor() {
         { divider: true },
         { label: 'Rimuovi Selezionate', icon: <Trash2 className="w-4 h-4" />, onClick: handleRemoveSelected, disabled: selectedPages.size === 0 },
         { label: 'Duplica Selezionate', icon: <Copy className="w-4 h-4" />, onClick: handleDuplicateSelected, disabled: selectedPages.size === 0 },
+        { divider: true },
+        {
+          label: 'Inserisci Pagina Vuota...',
+          icon: <FilePlus className="w-4 h-4 text-blue-600" />,
+          onClick: () => {
+            if (pages.length === 0) return;
+            const targetId =
+              selectedPages.size > 0
+                ? pages.find((p) => selectedPages.has(p.id))?.id ?? pages[pages.length - 1].id
+                : pages[pages.length - 1].id;
+            setBlankInsertAfterPageId(targetId);
+          },
+          disabled: pages.length === 0,
+        },
       ]
     },
     {
@@ -1313,6 +1377,8 @@ export default function PDFEditor() {
     {
       title: 'Strumenti',
       items: [
+        { label: 'Modalità Registri (Prospetti SX + DX)...', icon: <BookOpen className="w-4 h-4 text-blue-700" />, onClick: openRegisterMode },
+        { divider: true },
         { label: 'Unisci PDF...', icon: <Files className="w-4 h-4 text-blue-600" />, onClick: () => setIsMergeModalOpen(true) },
         { label: 'Sblocca PDF...', icon: <LockOpen className="w-4 h-4 text-amber-600" />, onClick: () => setIsUnlockModalOpen(true) },
         { label: 'Proteggi con Password...', icon: <Lock className="w-4 h-4 text-rose-600" />, onClick: () => setIsProtectModalOpen(true) },
@@ -1334,7 +1400,8 @@ export default function PDFEditor() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
+    <>
+    <div className={appMode === 'register' ? 'hidden' : 'min-h-screen bg-slate-50 flex flex-col'}>
       {/* Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-40 flex flex-col">
         {/* Menu Bar */}
@@ -1434,6 +1501,17 @@ export default function PDFEditor() {
           >
             <Maximize2 className="w-4 h-4" />
           </button>
+          <div className="ml-auto pl-2 shrink-0">
+            <button
+              type="button"
+              onClick={openRegisterMode}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors shadow-xs"
+              title="Passa alla postazione dedicata per grandi registri rilegati (ricomposizione prospetti SX + DX, rimozione bordi neri, allineamento righe e verifica coerenza)"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Modalità Registri</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -1479,6 +1557,17 @@ export default function PDFEditor() {
               >
                 <Files className="w-5 h-5" />
                 Unisci PDF
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openRegisterMode();
+                }}
+                className="flex items-center gap-2 px-6 py-3 bg-blue-700 text-white font-medium rounded-xl shadow-sm hover:bg-blue-800 transition-colors cursor-pointer"
+              >
+                <BookOpen className="w-5 h-5" />
+                Modalità Registri
               </button>
             </div>
           </div>
@@ -1606,6 +1695,39 @@ export default function PDFEditor() {
         onClose={() => setViewerPageIndex(null)}
       />
 
+      {blankInsertAfterPageId && (() => {
+        const idx = pages.findIndex((p) => p.id === blankInsertAfterPageId);
+        if (idx === -1) return null;
+        const nextBlankIdx = pages.findIndex((p, k) => k > idx && p.isBlank);
+        const isOddTotal = pages.length % 2 === 1;
+        const balanceMeta =
+          nextBlankIdx !== -1
+            ? `Riassorbe vuota #${nextBlankIdx + 1} (${pages.length} invariate)`
+            : isOddTotal
+              ? `${pages.length} → ${pages.length + 1} pag. (pari)`
+              : `${pages.length} → ${pages.length + 2} pag. (pari)`;
+        const balanceDescription =
+          nextBlankIdx !== -1
+            ? `Inserisce una pagina vuota dopo pag. ${idx + 1} e fa scorrere solo le pagine fino alla prima pagina vuota successiva (#${nextBlankIdx + 1}), riassorbendo lo scarto senza aumentare il totale.`
+            : isOddTotal
+              ? `Inserisce una pagina vuota dopo pag. ${idx + 1} portando il documento da ${pages.length} a ${pages.length + 1} pagine (conteggio pari per doppia pagina/fronte-retro).`
+              : `Nessuna pagina vuota successiva da riassorbire: inserisce una pagina vuota dopo pag. ${idx + 1} e una di chiusura in fondo per mantenere pari il conteggio (${pages.length} → ${pages.length + 2}).`;
+
+        return (
+          <InsertBlankPageModal
+            isOpen
+            title={`Inserisci Pagina Vuota dopo Pagina #${idx + 1}`}
+            subtitle="Scegli come gestire le pagine successive del PDF."
+            pushMeta={`${pages.length} → ${pages.length + 1} pag.`}
+            pushDescription={`Inserisce una pagina vuota dopo pag. ${idx + 1} e spinge in avanti tutte le pagine successive del documento.`}
+            balanceMeta={balanceMeta}
+            balanceDescription={balanceDescription}
+            onSelect={confirmInsertBlankPage}
+            onClose={() => setBlankInsertAfterPageId(null)}
+          />
+        );
+      })()}
+
       <SplitPageModal
         isOpen={isSplitModalOpen}
         onClose={() => setIsSplitModalOpen(false)}
@@ -1645,5 +1767,18 @@ export default function PDFEditor() {
         className="hidden"
       />
     </div>
+
+    {registerMounted && (
+      <div className={appMode === 'register' ? 'block' : 'hidden'}>
+        <RegisterWorkspace
+          onExitRegisterMode={() => setAppMode('pdf')}
+          onOpenExportedPdfInEditor={async (bytes, fileName) => {
+            await handleOpenExternalPdfInWorkspace(bytes, fileName);
+            setAppMode('pdf');
+          }}
+        />
+      </div>
+    )}
+    </>
   );
 }
